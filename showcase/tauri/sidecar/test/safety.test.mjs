@@ -1,6 +1,6 @@
 // The safety rules: what runs on its own, what needs a yes, what never runs. Run: npm test
 import assert from 'node:assert/strict';
-import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
+import { ASK, BLOCK, SAFE, checkDrawAction, checkLink, checkOpen, checkRead, checkTelegramSend, checkUrl, checkWrite, classifyCommand, isPrivateAddress, isYes, splitCommand } from '../safety.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
@@ -450,7 +450,7 @@ console.log('safety loophole tests: passed');
 // lines and unsafe addresses are blocked. Calls: read-only tools run, others ask, and action-named or destructive
 // ones ask even with Allow prompts skipped (always).
 {
-  const { checkMcpCall, checkTelegramSend, checkMcpServer } = await import('../safety.mjs');
+  const { checkMcpCall, checkMcpServer } = await import('../safety.mjs');
   const bad = [];
   const servers = [
     [{ name: 'everything', command: 'npx', args: ['-y', '@modelcontextprotocol/server-everything'] }, ASK],
