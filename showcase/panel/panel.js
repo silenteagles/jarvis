@@ -1151,7 +1151,86 @@
   }
 
   // ---------------------------------------------------------------- render
-  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, whatsnew: whatsNewPage };
+  // ---------------------------------------------------------------- Telegram
+  function telegramPage() {
+    const t = state.telegram ?? {};
+    ui.tg ??= { token: '', chatId: t.chatId ?? '', password: '', syncedChatId: t.chatId ?? '' };
+    if (ui.tg.syncedChatId !== (t.chatId ?? '')) {
+      ui.tg.chatId = t.chatId ?? '';
+      ui.tg.syncedChatId = t.chatId ?? '';
+    }
+    const statusText = t.connected
+      ? `Connected as ${t.botUsername || 'bot'}`
+      : t.error
+        ? `Error: ${t.error}`
+        : t.enabled
+          ? 'Starting…'
+          : t.tokenSaved
+            ? `Off (${t.botUsername || 'token saved'})`
+            : 'Not configured';
+    const tokenInput = el('span', { className: 'px field' }, el('input', {
+      id: 'tg-token', type: 'password', value: ui.tg.token,
+      placeholder: t.tokenSaved ? 'Token saved (paste new token to replace)' : '123456:ABC-DEF… (from @BotFather)',
+      'aria-label': 'Telegram bot token', autocomplete: 'off', spellcheck: false, maxLength: 300,
+      on: { input: (e) => { ui.tg.token = e.target.value; } },
+    }));
+    const chatInput = el('span', { className: 'px field' }, el('input', {
+      id: 'tg-chatid', type: 'text', value: ui.tg.chatId,
+      placeholder: 'Your numeric Chat ID (send /start to your bot to see it)',
+      'aria-label': 'Allowed Telegram Chat ID', autocomplete: 'off', spellcheck: false, maxLength: 40,
+      on: { input: (e) => { ui.tg.chatId = e.target.value; } },
+    }));
+    const passInput = el('span', { className: 'px field' }, el('input', {
+      id: 'tg-pass', type: 'password', value: ui.tg.password,
+      placeholder: t.passwordSaved ? 'Password set (enter new password to change)' : 'Optional remote unlock password (/auth)',
+      'aria-label': 'Remote Telegram password', autocomplete: 'off', spellcheck: false, maxLength: 120,
+      on: { input: (e) => { ui.tg.password = e.target.value; } },
+    }));
+    return [
+      group('Telegram', 'Control Jarvis from your phone: chat, Second Brain, screenshots, files, and voice notes.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Status', el('small', { className: `wrap${t.error ? ' late' : t.connected ? ' ok' : ''}`, textContent: statusText })),
+          el('span', { className: 'links' },
+            t.tokenSaved ? link('Test', () => send({ type: 'telegram', op: 'test' }), { k: 'tgtest', aria: 'Test Telegram connection' }) : null)),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Enable Telegram bot', el('small', { textContent: 'Listens in the background while Jarvis is running.' })),
+          el('button', {
+            className: `px sw${t.enabled ? ' on' : ''}`, type: 'button', role: 'switch',
+            'aria-checked': String(!!t.enabled), 'aria-label': 'Enable Telegram bot', 'data-k': 'tgenable',
+            disabled: !t.tokenSaved && !t.enabled,
+            on: { click: () => send({ type: 'telegram', op: 'set_enabled', on: !t.enabled }) },
+          }, el('span', { className: 'knob' })))),
+      group('Bot token', 'Encrypted in your OS secret store (never saved in plain text).', null,
+        el('div', { className: 'keyform' }, tokenInput),
+        el('div', { className: 'setting' },
+          el('span', {}, t.tokenSaved ? 'Token saved in OS keychain' : 'No token saved'),
+          el('span', { className: 'links' },
+            btn('Save token', () => {
+              if (!ui.tg.token.trim()) return;
+              send({ type: 'telegram', op: 'save_token', token: ui.tg.token.trim() });
+              ui.tg.token = '';
+            }, { k: 'tgsavetoken', kind: 'primary' }),
+            t.tokenSaved ? link('Remove', () => send({ type: 'telegram', op: 'remove_token' }), { k: 'tgremovetoken', danger: true }) : null))),
+      group('Security', 'Lock the bot to your Telegram account and optionally require /auth <password>.', null,
+        el('div', { className: 'keyform' }, chatInput),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Allowed Chat ID', el('small', { textContent: t.chatId ? `Locked to ${t.chatId}` : 'Send /start to your bot after saving the token to see your Chat ID.' })),
+          btn('Save Chat ID', () => send({ type: 'telegram', op: 'set_chat_id', chatId: ui.tg.chatId.trim() }), { k: 'tgsavechat' })),
+        el('div', { className: 'keyform' }, passInput),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Remote password (/auth & /lock)', el('small', { textContent: t.passwordSaved ? `Password required · auto-locks after ${t.authTimeoutMin || 30} min` : 'Off (Chat ID lock only)' })),
+          el('span', { className: 'links' },
+            btn('Save password', () => {
+              if (!ui.tg.password.trim()) return;
+              send({ type: 'telegram', op: 'set_password', password: ui.tg.password.trim() });
+              ui.tg.password = '';
+            }, { k: 'tgsavepass' }),
+            t.passwordSaved ? link('Remove', () => send({ type: 'telegram', op: 'remove_password' }), { k: 'tgremovepass', danger: true }) : null)),
+        picks('Auto-lock timeout', [['15', '15 min'], ['30', '30 min'], ['60', '1 hr'], ['120', '2 hr']], String(t.authTimeoutMin || 30), (v) => send({ type: 'telegram', op: 'set_timeout', minutes: Number(v) }), 'tgtimeout')),
+    ];
+  }
+
+  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, telegram: telegramPage, whatsnew: whatsNewPage };
   // focusKey: what to focus after (a data-k, or an element id); otherwise whatever had focus keeps it.
   function render(focusKey, animate = false) {
     if (!state) return;

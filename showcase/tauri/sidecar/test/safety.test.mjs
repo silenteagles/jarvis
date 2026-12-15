@@ -450,7 +450,7 @@ console.log('safety loophole tests: passed');
 // lines and unsafe addresses are blocked. Calls: read-only tools run, others ask, and action-named or destructive
 // ones ask even with Allow prompts skipped (always).
 {
-  const { checkMcpCall, checkMcpServer } = await import('../safety.mjs');
+  const { checkMcpCall, checkTelegramSend, checkMcpServer } = await import('../safety.mjs');
   const bad = [];
   const servers = [
     [{ name: 'everything', command: 'npx', args: ['-y', '@modelcontextprotocol/server-everything'] }, ASK],
@@ -605,4 +605,17 @@ console.log('safety loophole tests: passed');
   } finally { fs.rmSync(T, { recursive: true, force: true }); }
   if (failures.length) { console.error(failures.join('\n')); process.exit(1); }
   console.log('safety (read-only tree) tests: passed');
+}
+
+// Telegram outgoing send checks: blocks empty messages and sensitive files, allows normal text & safe files.
+{
+  const H = '/Users/alex';
+  assert.equal(checkTelegramSend({}, H).level, BLOCK, 'telegram empty send blocked');
+  assert.equal(checkTelegramSend({ text: '   ' }, H).level, BLOCK, 'telegram blank text blocked');
+  assert.equal(checkTelegramSend({ text: 'Hello from Jarvis' }, H).level, SAFE, 'telegram text allowed');
+  assert.equal(checkTelegramSend({ file: `${H}/Documents/report.pdf` }, H).level, SAFE, 'telegram safe file allowed');
+  assert.equal(checkTelegramSend({ file: `${H}/.env` }, H).level, BLOCK, 'telegram .env blocked');
+  assert.equal(checkTelegramSend({ file: `${H}/.ssh/id_rsa` }, H).level, BLOCK, 'telegram ssh key blocked');
+  assert.equal(checkTelegramSend({ text: 'hi', file: `${H}/.gg/auth.json` }, H).level, BLOCK, 'telegram auth.json blocked');
+  console.log('safety (telegram) tests: passed');
 }

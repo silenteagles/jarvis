@@ -639,3 +639,15 @@ export function checkMcpCall({ name, annotations } = {}) {
   if (a.readOnlyHint === true) return verdict(SAFE);
   return { ...verdict(ASK, "The server doesn't say it only reads."), always: false };
 }
+
+/** Outgoing Telegram send check: rejects empty payloads and blocks any file that checkRead forbids (keys, .env, .ssh). */
+export function checkTelegramSend({ text = '', file = '' } = {}, home) {
+  const t = String(text ?? '').trim();
+  const f = String(file ?? '').trim();
+  if (!t && !f) return verdict(BLOCK, 'Nothing to send to Telegram.');
+  if (f) {
+    const r = checkRead(f, home);
+    if (r.level === BLOCK) return r;
+  }
+  return verdict(SAFE);
+}

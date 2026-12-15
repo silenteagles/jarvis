@@ -8,7 +8,7 @@ import path from 'node:path';
 import { createWebFetchTool, createWebSearchTool, runSideWebSearch, runSideWebSearchViaClaudeCode } from '@kenkaiiii/ggcoder/web';
 import { z } from 'zod';
 import { parseSipsSize, readProblem, rematch, sameBounds, shotFits, shotMap, shotProblem, shotUnits, snapRect, toScreen } from './pointing.mjs';
-import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
+import { ASK, BLOCK, checkDrawAction, checkFetch, checkOpen, checkRead, checkTelegramSend, checkWrite, classifyCommand, isRiskyClick, isYes, riskyKind } from './safety.mjs';
 import { CARDS, DrawArgs, LIMITS, checkDraw, createLists, createParts, createPhotos, describeParts, faviconFor, pickTextMatch, quizNote, resolveTargets, wholeLines } from './draw.mjs';
 import { plain } from './intro.mjs';
 import { linuxSession, seesPointer } from './platform.mjs';
@@ -255,7 +255,7 @@ export function oneYesNoAtATime(ask) {
   };
 }
 
-export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null }) {
+export function createTools({ allowActions, ui, ask, openUrl, onCommitments, focus = null, firedReminders = () => [], showList, fmtWhen, commitmentsText, userName, onPlan = () => {}, speak = () => false, onHandoff = () => {}, watchClicks = () => {}, onInkGone = () => {}, askShell = async () => ({ ok: false, error: 'Jarvis isn\'t running.' }), workdir = HOME, fileDir = () => '', readOnly = () => [], own = null, sideSearch = async () => null, pointScale = () => 'pixels', skipAllow = () => false, rememberAllow = true, jobs = null, skills = null, telegram = null }) {
   // Relative paths (and run_command) start in workdir: ~/Jarvis for the chat, its own folder for an agent.
   // fileDir: where the file tools' relative paths and run_command start instead, when set (the chat's second brain,
   // secondbrain.mjs), so `grep x _context/…` finds the same notes read_file does. Its read-only folders still hold.
@@ -1232,6 +1232,21 @@ A drawing stays until the user clears it or the window changes; your next drawin
       parameters: z.object({}),
       execute: async () => focus.stop(),
     }] : []),
+    ...(telegram ? [{
+      name: 'send_telegram',
+      description: `Send a message or file to ${userName}'s Telegram (configured in Settings → Telegram). Use when they ask to send a summary, note, or file to their phone/Telegram.`,
+      parameters: z.object({
+        text: z.string().max(4000).optional().describe('Message text or file caption to send.'),
+        file: z.string().max(500).optional().describe('Optional path to a local file to send as a Telegram document.'),
+      }),
+      execute: async ({ text = '', file = '' }) => {
+        const v = checkTelegramSend({ text, file }, HOME);
+        if (v.level === BLOCK) return { content: [{ type: 'text', text: v.reason || 'Blocked for safety.' }], isError: true };
+        const res = await telegram.sendToOwner({ text, file });
+        if (!res?.ok) return { content: [{ type: 'text', text: res?.error || 'Could not send to Telegram.' }], isError: true };
+        return { content: [{ type: 'text', text: res.message || 'Sent to Telegram.' }] };
+      },
+    }] : []),
   ];
 
   // What's in front, for the live state. Quick and never fails: '' if the helper is missing, slow or denied.
@@ -1253,5 +1268,14 @@ A drawing stays until the user clears it or the window changes; your next drawin
     const b = r?.window?.bounds;
     return Array.isArray(b) && b.length === 4 && b.every(Number.isFinite) ? b : null;
   }
-  return { tools, hands, whereNow, frontNow, frontBounds, ink: inkEvents, nextTurn: () => ++turn };
+    // Capture the full screen as a JPEG buffer (used by Telegram /screenshot and /look).
+  async function captureScreen() {
+    try {
+      const res = await screenshot({ target: 'screen' });
+      const img = res?.content?.find((c) => c?.type === 'image' && c?.data);
+      if (!img) return null;
+      return { buffer: Buffer.from(img.data, 'base64'), mimeType: img.mimeType || 'image/jpeg' };
+    } catch { return null; }
+  }
+  return { tools, hands, whereNow, frontNow, frontBounds, captureScreen, ink: inkEvents, nextTurn: () => ++turn };
 }

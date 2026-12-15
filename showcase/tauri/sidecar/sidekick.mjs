@@ -71,6 +71,7 @@ import { guardTools } from './loopguard.mjs';
 import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skillIndex } from './skills.mjs';
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
+import { createTelegramBridge } from './telegram.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -151,6 +152,11 @@ const DEFAULTS = {
   fishModel: FISH_CHOICES[0].id, // Drama 3 (most expressive) or S2.1 Pro (natural pace, cheaper)
   geminiVoices: {}, // look → the Gemini voice it speaks in, where picked in the setup guide or the panel (else GEMINI_LOOK_VOICES)
   geminiModel: GEMINI_MODEL, // Flash Lite (quick, cheaper) or Flash (studio quality)
+  telegramEnabled: false,
+  telegramChatId: '',
+  telegramTokenSaved: false,
+  telegramPasswordSaved: false,
+  telegramAuthTimeoutMin: 30,
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -677,7 +683,51 @@ const userName = (() => {
 // The open request's voice, if replies are spoken: draw's beat lines are said on it, in order with the reply. In a
 // Live call, she says them after draw answers, and draw's overlay messages wait in the call for her voice (livecall.mjs).
 let turnVoice = null;
-const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn } = createTools({
+let captureScreenFn = async () => null;
+async function transcribeTelegramVoice(buffer, mimeType = 'audio/ogg') {
+  const key = (await voiceKey('gemini').catch(() => null)) || process.env.GEMINI_API_KEY || '';
+  if (!key) return '';
+  try {
+    const { GoogleGenAI } = await import('@google/genai');
+    const ai = new GoogleGenAI({ apiKey: key });
+    const res = await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: [
+        { text: 'Transcribe this voice message accurately in plain text only, without commentary.' },
+        { inlineData: { mimeType, data: buffer.toString('base64') } },
+      ],
+    });
+    return String(res?.text ?? '').trim();
+  } catch (e) {
+    logLine('telegram_stt_err', { error: String(e?.message ?? e).slice(0, 120) });
+    return '';
+  }
+}
+const telegram = createTelegramBridge({
+  getConfig: () => config,
+  saveConfig: () => saveConfig(),
+  secrets,
+  askAgent: async (text, image) => {
+    await enqueue(text, { image, note: 'Message from the user on Telegram. Reply clearly in plain text suitable for Telegram.' });
+    return plain(lastReply) || (lastFailed ? 'I ran into an error handling that request.' : 'Done.');
+  },
+  stopAgent: () => { interruptQuietly('telegram'); speech.stop(); },
+  captureScreen: () => captureScreenFn(),
+  getStatus: () => ({
+    status: busy ? 'Busy' : 'Ready',
+    model: config.model ? `${PROVIDER_LABELS[config.provider] ?? config.provider} / ${config.model}` : 'Not signed in',
+  }),
+  getMemory: () => {
+    const facts = listFacts().slice(-15).map((f) => `- ${f.text}`);
+    const b = brain();
+    const head = b?.root ? `Second brain: ${b.root}\n` : '';
+    return `${head}${facts.length ? `Saved memories (${facts.length} recent):\n${facts.join('\n')}` : 'No saved memories yet.'}`;
+  },
+  transcribeVoice: transcribeTelegramVoice,
+  onStatusChange: () => { if (panelOpen) panel(); },
+  log: (ev, data) => logLine(ev, data),
+});
+const { tools, hands, whereNow, frontNow: frontData, frontBounds, captureScreen, ink, nextTurn } = createTools({
   focus: HANDS_OK ? { start: (m, t) => startFocus(m, t), stop: () => stopFocus() } : null,
   firedReminders: () => firedReminders,
   allowActions: () => config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, ask, openUrl, userName,
@@ -696,6 +746,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
   pointScale: () => pointScale(config.model ?? ''),
   jobs: { changed: () => { scheduleJobs(); panel(); }, run: (id) => runJob(getJob(id), { now: true }) },
   skills: { changed: () => panel(), used: (s) => { skillsUsed.add(s.slug); } },
+  telegram,
   // web_search's side search runs on the chat's own Anthropic sign-in; other providers use the keyless engines.
   sideSearch: async () => {
     if (config.provider !== 'anthropic') return null;
@@ -705,6 +756,7 @@ const { tools, hands, whereNow, frontNow: frontData, frontBounds, ink, nextTurn 
     return c?.accessToken ? { apiKey: c.accessToken, baseUrl: c.baseUrl } : null;
   },
 });
+captureScreenFn = captureScreen;
 // The app's own manual, read when they ask about Jarvis rather than sent with every request.
 tools.push({
   name: 'about_jarvis',
@@ -2260,6 +2312,37 @@ function brainState() {
 }
 // The page's messages: check (the status of each location typed, and what root holds), save (an existing folder,
 // with any location chosen by hand) and create (a new one: folders and starter files, never over a file).
+async function onTelegram(m) {
+  try {
+    if (m.op === 'save_token') {
+      const r = await telegram.saveToken(String(m.token ?? '').slice(0, 500));
+      panelNote(`Telegram bot connected (${r.username}).`);
+    } else if (m.op === 'remove_token') {
+      await telegram.removeToken();
+      panelNote('Telegram bot token removed.');
+    } else if (m.op === 'set_enabled') {
+      await telegram.setEnabled(m.on === true);
+    } else if (m.op === 'set_chat_id') {
+      telegram.setChatId(String(m.chatId ?? '').slice(0, 64));
+      panelNote(config.telegramChatId ? `Allowed Chat ID saved (${config.telegramChatId}).` : 'Allowed Chat ID cleared.');
+    } else if (m.op === 'set_password') {
+      await telegram.setPassword(String(m.password ?? '').slice(0, 200));
+      panelNote('Remote Telegram password saved.');
+    } else if (m.op === 'remove_password') {
+      await telegram.removePassword();
+      panelNote('Remote Telegram password removed.');
+    } else if (m.op === 'set_timeout') {
+      telegram.setTimeoutMinutes(m.minutes);
+    } else if (m.op === 'test') {
+      const msg = await telegram.testConnection();
+      panelNote(msg);
+    }
+  } catch (e) {
+    panelNote(String(e?.message ?? e), true);
+  } finally {
+    panel();
+  }
+}
 function onSecondBrain(m) {
   const form = Object.fromEntries(BRAIN_KEYS.map((k) => [k, String(m.form?.[k] ?? '').slice(0, 1000)]));
   const reply = (msg) => send({ type: 'panel', msg: { kind: 'brain', seq: m.seq ?? 0, ...msg } });
@@ -2346,7 +2429,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), telegram: telegram.status(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -3049,6 +3132,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   else if (m.type === 'copy_bind' && Object.hasOwn(BIND, String(m.which))) shellCall({ type: 'clipboard', text: BIND[m.which] }).then((r) => send({ type: onboarding ? 'onboard' : 'panel', msg: { kind: 'copied', which: String(m.which), ok: !!r?.ok } }));
   // Copy details: the last error someone saw, with the version and OS, scrubbed (never other text).
   else if (m.type === 'secondbrain') onSecondBrain(m);
+  else if (m.type === 'telegram') onTelegram(m).catch((e) => console.error('telegram', e));
   else if (m.type === 'copy_problem') copyProblem(m.from).catch((e) => console.error('copy problem', e));
   // The shell's answers to what tools asked of it (Linux screenshots and copying).
   else if (m.type === 'screenshot_done' || m.type === 'clipboard_done') shellAnswer(m);
@@ -3067,6 +3151,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (busy) syncSession();
   liveCall.hangUp('quit');
   agents.stopAll();
+  telegram.stop().catch(() => {});
   mcp.dispose();
   closeSpare();
   Promise.race([flushWrites(), new Promise((r) => setTimeout(r, 3000))]).finally(() => process.exit(0));
@@ -3169,6 +3254,7 @@ function scheduleJobs() {
 scheduleJobs();
 // Saved connections come up a moment after launch, so their tools are ready when first asked for.
 if (mcp.status().some((s) => s.enabled)) setTimeout(() => mcp.ready().then(() => panel(), (e) => console.error('mcp', e)), 5000).unref?.();
+telegram.loadSecrets().then(() => { if (config.telegramEnabled && config.telegramTokenSaved) return telegram.start(); }).catch((e) => console.error('telegram init', e));
 
 // News from background agents (done, couldn't finish, waiting for a yes): one system turn for all of it, only when
 // the chat is free and it has been quiet a moment. Ended before this launch: kept for their next message instead.
