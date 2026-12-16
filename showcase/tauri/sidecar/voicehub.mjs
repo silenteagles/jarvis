@@ -21,8 +21,8 @@ export const CUSTOM_TTS_PRESETS = [
 // Fallback list of verified OpenRouter free models that accept image input and support tool calling.
 export const FREE_OPENROUTER_PRESETS = [
   { id: 'openrouter/free', label: 'OpenRouter Auto Free', contextWindow: 200_000, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: false },
-  { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (Free)', contextWindow: 262_144, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: false },
   { id: 'google/gemma-4-26b-a4b-it:free', label: 'Gemma 4 26B A4B (Free)', contextWindow: 262_144, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: false },
+  { id: 'google/gemma-4-31b-it:free', label: 'Gemma 4 31B (Free)', contextWindow: 262_144, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: false },
   { id: 'nvidia/nemotron-3.5-super-vl:free', label: 'Nemotron 3.5 Super VL (Free)', contextWindow: 1_000_000, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: true },
   { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', label: 'Nemotron 3 Nano Omni (Free)', contextWindow: 256_000, maxOutputTokens: 4096, supportsImages: true, supportsTools: true, supportsThinking: true },
 ];

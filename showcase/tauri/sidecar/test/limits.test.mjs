@@ -1,6 +1,6 @@
 // Usage limits (limits.mjs): spotting a limit, when it resets, and which model is free. Run: npm test
 import assert from 'node:assert/strict';
-import { COOLDOWN, becauseOf, createLimits, firstFree, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
+import { COOLDOWN, becauseOf, canSwitchFreeModel, isOpenRouterAccountLimit, isOpenRouterFree, createLimits, firstFree, isQuota, limitFrom, resetAt, untilWords } from '../limits.mjs';
 
 const now = new Date(2026, 10, 16, 14, 30, 0).getTime(); // 2:30 pm, local
 const HOUR = 3600_000, MIN = 60_000;
@@ -132,5 +132,23 @@ assert.equal(untilWords(new Date(2026, 10, 16, 16, 10).getTime(), now), '4:10 pm
 assert.equal(untilWords(new Date(2026, 10, 16, 9, 5).getTime() + 24 * HOUR, now), 'tomorrow 9:05 am');
 assert.equal(untilWords(new Date(2026, 10, 16, 0, 0).getTime(), now), '12:00 am');
 assert.equal(untilWords(NaN, now), '');
+
+// OpenRouter free models: one limited model hands over; the account-wide limit does not
+{
+  const m = 'google/gemma-4-31b-it:free';
+  assert.ok(isOpenRouterFree('openrouter', m) && isOpenRouterFree('openrouter', 'openrouter/free'));
+  assert.ok(!isOpenRouterFree('openrouter', 'vendor/paid') && !isOpenRouterFree('gemini', m));
+  assert.ok(canSwitchFreeModel('openrouter', m, err('429 rate limit'), 'limit'));
+  assert.ok(canSwitchFreeModel('openrouter', m, err('502 Provider returned error'), 'down'));
+  assert.ok(!canSwitchFreeModel('openrouter', m, err('fetch failed'), 'down'));
+  assert.ok(!canSwitchFreeModel('openrouter', m, err('401 unauthorized'), 'auth'));
+  const daily = err('429 Rate limit exceeded: free-models-per-day');
+  assert.ok(isOpenRouterAccountLimit(daily));
+  assert.ok(!canSwitchFreeModel('openrouter', m, daily, 'limit'));
+  const lim = createLimits({ now: () => now }); lim.mark(`openrouter:${m}`, now + HOUR);
+  const a = { provider: 'openrouter', model: m, spec: `openrouter:${m}` };
+  const b = { provider: 'openrouter', model: 'openrouter/free', spec: 'openrouter:openrouter/free' };
+  assert.equal(firstFree([a, b], lim).pick, b);
+}
 
 console.log('limits tests: passed');

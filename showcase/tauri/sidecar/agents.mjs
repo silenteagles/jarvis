@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { askedLine, exactWords, userWordsBlock, withWords } from './quote.mjs';
+import { MAX_FREE_SWITCHES, buildResumePrompt, redactSecrets } from './taskresume.mjs';
 import { jarvisRoot } from './store.mjs';
 import { withRole } from './subagents.mjs';
 
@@ -292,6 +293,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
       if (!a?.id || agents.has(a.id) || !AGENT_TYPES.includes(a.type)) continue;
       Object.assign(a, { dir: path.join(dirOf, name), folder: name, ask: null, workFrom: null });
       if (a.state === 'working' || a.state === 'waiting') { a.state = 'stopped'; a.reason = 'Jarvis closed'; a.ended = a.ended ?? now(); a.seen = true; a.told = true; await record(a); }
+      if (a.state === 'paused') {
+        a.checkpoint = await fs.promises.readFile(path.join(dirOf, name, '.checkpoint.json'), 'utf8').then(JSON.parse, () => null);
+      }
       if (now() - (a.ended ?? a.started ?? 0) < 30 * 24 * 3600_000) agents.set(a.id, a);
     }
   })().catch((e) => log('agents_load', { error: String(e.message) }));
@@ -413,6 +417,9 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     else if (m.t === 'creds') {
       Promise.resolve().then(() => config.creds(a.model)).then((c) => ({ apiKey: c?.accessToken ?? c?.apiKey, accountId: c?.accountId }), (e) => ({ error: String(e?.message ?? e) }))
         .then((value) => { if (p.child.connected) p.child.send({ t: 'reply', id: m.id, value }); });
+    } else if (m.t === 'checkpoint' && m.checkpoint) {
+      a.checkpoint = redactSecrets(m.checkpoint);
+      fs.promises.writeFile(path.join(a.dir, '.checkpoint.json'), JSON.stringify(a.checkpoint, null, 2)).catch(() => {});
     } else if (m.t === 'finish') a.result = m.result;
     else if (m.t === 'end') p.end = m;
   }
@@ -428,9 +435,56 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     clearTimeout(p.kill);
     if (a.state === 'working' && a.workFrom) a.workMs += now() - a.workFrom;
     a.workFrom = null; a.ask = null; a.ended = now(); a.tool = null;
+    const cp = p.end?.checkpoint ?? a.checkpoint ?? null;
+    if (cp && p.stopping?.state !== 'stopped') {
+      a.checkpoint = redactSecrets(cp);
+      await fs.promises.writeFile(path.join(a.dir, '.checkpoint.json'), JSON.stringify(a.checkpoint, null, 2)).catch(() => {});
+    }
+    if (!p.stopping && !p.end?.ok && p.end?.limit && typeof config.switchModel === 'function') {
+      const sw = await Promise.resolve(config.switchModel(a, p.end)).catch(() => null);
+      if (sw?.model && (a.switchCount ?? 0) < MAX_FREE_SWITCHES) {
+        a.switchCount = (a.switchCount ?? 0) + 1;
+        a.model = sw.model;
+        a.state = 'working';
+        a.workFrom = now();
+        a.ended = null;
+        await saveState(a);
+        const resumeText = buildResumePrompt(a.checkpoint ?? { request: a.request || a.brief }, {
+          userName,
+          assistant: 'Jarvis',
+          from: sw.from || '',
+          untilText: sw.untilText || '',
+          because: sw.because || '',
+        });
+        const content = `${resumeText}\n\nOriginal brief:\n${a.brief}`;
+        spawn(a, {
+          t: 'start',
+          agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns, request: a.request, brief: a.brief, priorCheckpoint: a.checkpoint },
+          model: sw.model,
+          content,
+        });
+        tell('update', a);
+        log('agent_switch', { id: a.id, provider: sw.model.provider, model: sw.model.model, count: a.switchCount });
+        return;
+      }
+      a.state = 'paused';
+      a.result = null;
+      a.reason = one(sw?.reason || p.end?.error || 'All models are currently limited', 140);
+      a.resumeAt = sw?.resumeAt ?? p.end?.limit?.until ?? null;
+      a.told = false;
+      await saveState(a);
+      tell('update', a);
+      log('agent_paused', { id: a.id, reason: a.reason, resumeAt: a.resumeAt });
+      return;
+    }
     if (p.stopping) { a.state = p.stopping.state; a.reason = p.stopping.reason; if (a.state !== 'done') a.result = null; }
     else if (p.end?.ok && a.result) a.state = 'done';
     else { a.state = 'failed'; a.result = null; a.reason = p.end?.error ? one(p.end.error, 120) : `It crashed (${code ?? signal})`; }
+    if (a.state === 'done' || a.state === 'stopped') {
+      a.checkpoint = null;
+      a.resumeAt = null;
+      await fs.promises.rm(path.join(a.dir, '.checkpoint.json'), { force: true }).catch(() => {});
+    }
     // Done and failed are news for the chat; stopping one (them, or closing Jarvis) isn't.
     a.told = a.state === 'stopped';
     if (a.state === 'done' && a.deliverTo) await deliver(a);
@@ -454,7 +508,15 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
 
   function stop(id, { state = 'stopped', reason = 'Stopped by you' } = {}) {
     const a = agents.get(String(id)), p = procs.get(String(id));
-    if (!a || !p) return false;
+    if (!a) return false;
+    if (!p) {
+      if (a.state !== 'paused') return false;
+      a.state = state; a.reason = reason; a.ended = now(); a.resumeAt = null; a.checkpoint = null; a.told = true;
+      fs.promises.rm(path.join(a.dir, '.checkpoint.json'), { force: true }).catch(() => {});
+      saveState(a);
+      tell('gone', a);
+      return true;
+    }
     if (p.stopping) return true;
     p.stopping = { state, reason };
     try { p.child.kill('SIGTERM'); } catch {}
@@ -576,8 +638,39 @@ export function createAgents({ fork, ui, config, root, userName = 'The user', ru
     },
   ];
 
+  async function resumePaused(id = null) {
+    await loaded;
+    let resumed = 0;
+    for (const a of agents.values()) {
+      if (a.state !== 'paused') continue;
+      if (id && a.id !== String(id)) continue;
+      const md = await Promise.resolve(config.model?.(null)).catch(() => null);
+      if (!md) continue;
+      a.model = md;
+      a.state = 'working';
+      a.workFrom = now();
+      a.ended = null;
+      a.resumeAt = null;
+      a.reason = null;
+      a.switchCount = 0;
+      const cp = a.checkpoint ?? await fs.promises.readFile(path.join(a.dir, '.checkpoint.json'), 'utf8').then(JSON.parse, () => null);
+      await saveState(a);
+      const resumeText = buildResumePrompt(cp ?? { request: a.request || a.brief }, { userName, assistant: 'Jarvis' });
+      const content = `${resumeText}\n\nOriginal brief:\n${a.brief}`;
+      spawn(a, {
+        t: 'start',
+        agent: { id: a.id, type: a.type, dir: a.dir, deliverTo: a.deliverTo, returns: a.returns, userName, allow: config.allowActions(), readOnly: config.readOnly?.() ?? [], maxTurns: LIMITS.turns, request: a.request, brief: a.brief, priorCheckpoint: cp },
+        model: md,
+        content,
+      });
+      tell('update', a);
+      resumed++;
+    }
+    return resumed;
+  }
+
   return {
-    tools, loaded, check, stop, answer, openFile, openFolder, dismiss, steer, report,
+    tools, loaded, check, stop, answer, openFile, openFolder, dismiss, steer, report, resumePaused,
     start, get: (id) => agents.get(String(id)), list: () => [...agents.values()],
     running: () => running().length,
     news: () => agentNews([...agents.values()], { launchAt }),
@@ -597,7 +690,7 @@ async function listFiles(dir) {
     for (const e of await fs.promises.readdir(path.join(dir, rel), { withFileTypes: true }).catch(() => [])) {
       if (out.length >= 60) return;
       const r = rel ? `${rel}/${e.name}` : e.name;
-      if (!rel && (e.name === '.agent.json' || e.name === 'history.md' || e.name === 'work')) continue;
+      if (!rel && (e.name === '.agent.json' || e.name === '.checkpoint.json' || e.name === 'history.md' || e.name === 'work')) continue;
       if (e.isDirectory()) { if (e.name !== 'node_modules' && !e.name.startsWith('.')) await walk(r); } else out.push(r);
     }
   };

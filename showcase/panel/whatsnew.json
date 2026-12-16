@@ -1,6 +1,29 @@
 {
   "updates": [
     {
+      "version": "0.2.16",
+      "date": "2026-12-16",
+      "title": "Auto Model Switch & Task Resume",
+      "summary": "Automatic free model switching, mid-task checkpoints, pause/resume, and max_tokens continuation.",
+      "items": [
+        {
+          "kind": "new",
+          "title": "Auto free model switching",
+          "text": "Moves to the next free vision+tool model on limit, or your backup on account limit."
+        },
+        {
+          "kind": "new",
+          "title": "Mid-task checkpoint & resume",
+          "text": "Saves tools, plan, and partial replies so the next model continues without repeating."
+        },
+        {
+          "kind": "new",
+          "title": "Pause, restart & cancel",
+          "text": "Pauses tasks when all models hit limits and resumes after reset, switch, or restart."
+        }
+      ]
+    },
+    {
       "version": "0.2.15",
       "date": "2026-12-16",
       "title": "Voice Hub Reliability Fixes",
@@ -1325,17 +1348,6 @@
           "kind": "improved",
           "title": "Photo cards fit",
           "text": "Photo cards now size themselves to the picture."
-        }
-      ]
-    },
-    {
-      "version": "0.1.22",
-      "date": "2026-11-08",
-      "items": [
-        {
-          "kind": "fixed",
-          "title": "Stop really stops",
-          "text": "After you hit Stop, leftover tool labels no longer hang around."
         }
       ]
     }

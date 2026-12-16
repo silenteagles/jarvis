@@ -74,6 +74,17 @@ export function limitFrom(err, now = Date.now()) {
   return { kind, until: Math.min(now + 24 * HOUR, Math.max(now + 30_000, at)) };
 }
 
+// ---------- OpenRouter free models ----------
+export const isOpenRouterFree = (provider, model) => provider === 'openrouter' && (model === 'openrouter/free' || String(model ?? '').endsWith(':free'));
+/** The whole account's free allowance is used up: every free model is blocked, so switching between them won't help. */
+export const isOpenRouterAccountLimit = (err) => /free-models-per-(?:day|min)/i.test(textOf(err));
+/** Should only this one free model be set aside, and another free one tried? */
+export function canSwitchFreeModel(provider, model, err, kind) {
+  if (!isOpenRouterFree(provider, model) || isOpenRouterAccountLimit(err)) return false;
+  if (kind === 'down') return /\b50[0234]\b|bad gateway|provider returned error/i.test(textOf(err)); // not "you're offline"
+  return kind === 'limit' || kind === 'busy' || kind === 'missing';
+}
+
 /** Why, in a few words, for telling the user (and the model taking over). */
 export const becauseOf = (kind) => ({
   limit: 'it has reached its usage limit', credit: "its account is out of credit", busy: "it's overloaded",

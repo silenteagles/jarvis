@@ -50,7 +50,8 @@ import { LITE_BUDGET, LITE_TOOLS, LITE_TURNS, liteSystem } from './lite.mjs';
 import { handoffNote } from './quote.mjs';
 import { DELEGATE_MODES, SUBAGENTS, activeCrew, crewText, delegateNote, findSubagent } from './subagents.mjs';
 import { JOB_KINDS, findModelByName, findModelMention, hybridOn, isChitchat, jobKinds, kindOfTool, parseSpec, pickHeavy } from './route.mjs';
-import { becauseOf, createLimits, firstFree, isQuota, limitFrom, untilWords } from './limits.mjs';
+import { becauseOf, canSwitchFreeModel, createLimits, firstFree, isOpenRouterAccountLimit, isOpenRouterFree, isQuota, limitFrom, untilWords } from './limits.mjs';
+import { MAX_CONTINUATIONS, buildContinuePrompt, buildResumePrompt, createContinuationFilter, createResumeController, createTaskStore, createTaskTracker, handlePromptError, isOutputTokenCutoff } from './taskresume.mjs';
 import { SLOTS, isSetting, resolveEffort } from './effort.mjs';
 import { pickNotch } from './notch.mjs';
 import { DEFAULT_VOICE, FISH_CHOICES } from './fish.mjs';
@@ -138,6 +139,7 @@ const DEFAULTS = {
   delegate: 'ask', // 'ask': hand work to subagents only when they ask for an agent or background work; 'auto': also by itself
   crew: {}, // the model picked for each specialist ('provider:model'); one with none follows hybrid models if they are on
   backups: false, // the master switch for backup models when one is at its limit or unavailable
+  autoFreeSwitch: true, // a free OpenRouter model that's limited or busy hands over to the next free one
   fallbacks: ['', ''], // backup models, in order, for when the default hits its usage limit (limits.mjs)
   efforts: {}, // how hard each model slot thinks: default, each heavy job, backup1, backup2 ('' = automatic, 'off', or a level)
   notch: 'off', // where I appear: 'off' (beside the cursor, default), 'drop' (the capsule) or 'spread' (a Mac's notch; see notchMode)
@@ -620,9 +622,54 @@ const defaultSpecPick = () => { const d = defaultPick ?? { provider: config.prov
 /** The default, then the backups they set, in order: the models a request falls back through. */
 function chainOrder() {
   const out = [defaultSpecPick()];
+  if (config.autoFreeSwitch !== false && isOpenRouterFree(out[0].provider, out[0].model)) out.push(...freeOpenRouterPicks(out[0].model));
   if (config.backups) (config.fallbacks ?? []).slice(0, 2).forEach((s, i) => { const h = parseSpec(s); if (h && runnableSpec(h.provider, h.model)) out.push(pickOf(h.provider, h.model, `backup${i + 1}`)); });
   return out;
 }
+/** The other free OpenRouter models Jarvis can run (vision and tools). */
+function freeOpenRouterPicks(current) {
+  const picks = [];
+  for (const p of getCachedFreeOpenRouterPresets()) {
+    if (p.id === current || !p.supportsImages || !p.supportsTools) continue;
+    if (!getModel(p.id)) {
+      const { label, ...info } = p;
+      registerRuntimeModels([{ ...info, name: label, provider: 'openrouter' }]);
+    }
+    if (canRun('openrouter', p.id)) picks.push(pickOf('openrouter', p.id, 'backup_free'));
+  }
+  return picks;
+}
+const taskStore = createTaskStore({ filePath: path.join(STORE_DIR, 'paused-tasks.json') });
+let pausedResumeTimer = null;
+function schedulePausedResume() {
+  clearTimeout(pausedResumeTimer);
+  pausedResumeTimer = null;
+  const pausedChat = taskStore.listPaused('chat');
+  const pausedAgents = typeof agents?.list === 'function' ? agents.list().filter((a) => a.state === 'paused') : [];
+  if (!pausedChat.length && !pausedAgents.length) return;
+  const times = [...pausedChat.map((t) => t.resumeAt), ...pausedAgents.map((a) => a.resumeAt), ...limits.list().map((l) => l.until)].filter((n) => Number.isFinite(n));
+  if (!times.length) return;
+  const delay = Math.max(1000, Math.min(...times) - Date.now() + 500);
+  pausedResumeTimer = setTimeout(() => { tryResumePausedTasks(); }, delay);
+  pausedResumeTimer.unref?.();
+}
+const resumeCtl = createResumeController({
+  store: taskStore,
+  limits,
+  chainOrder,
+  isBusy: () => busy,
+  setRetryInfo: (info) => { retryInfo = info; },
+  enqueue: (text, opts) => enqueue(text, opts),
+  agents: {
+    list: () => (typeof agents?.list === 'function' ? agents.list() : []),
+    resumePaused: (id) => agents?.resumePaused?.(id),
+    stop: (id, opts) => agents?.stop?.(id, opts),
+  },
+  scheduleResume: () => schedulePausedResume(),
+  onPanel: () => { if (panelOpen) panel(); },
+});
+const tryResumePausedTasks = (id = null) => resumeCtl.tryResume(id);
+const cancelPausedTasks = (id = null) => resumeCtl.cancel(id);
 const slotOf = (spec) => chainOrder().find((c) => c.spec === spec)?.slot ?? JOB_KINDS.find((j) => parseSpec(config.heavy?.[j.kind])?.spec === spec)?.kind ?? null;
 /** The models that can run right now, for naming one in a request. */
 function candidates() {
@@ -809,7 +856,27 @@ const agents = createAgents({
   fork, ui, root: agentsRoot(), userName, runner: fileURLToPath(new URL('./agentrun.mjs', import.meta.url)),
   safety: { checkRead, checkWrite: (p, h, o = {}) => checkWrite(p, h, { ...o, readOnly: rawDirs() }), checkOpen, checkLink }, log: (kind, data) => { logLine(kind, data); if (kind === 'agent_end') panel(); }, // a scheduled job's row shows how its run went
   config: {
-    model: agentModel, subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: rawDirs, image: () => turnImage,
+    model: agentModel,
+    switchModel: async (a, errEnd) => {
+      const lim = errEnd?.limit;
+      if (!lim) return null;
+      const prov = a.model?.provider, mod = a.model?.model;
+      const orFree = config.autoFreeSwitch !== false && isOpenRouterFree(prov, mod);
+      const swap = orFree && canSwitchFreeModel(prov, mod, errEnd.error, lim.kind);
+      limits.mark(swap || lim.kind === 'missing' ? `${prov}:${mod}` : prov, lim.until, lim.kind);
+      const next = firstFree(chainOrder(), limits).pick;
+      if (!next) {
+        schedulePausedResume();
+        const reason = prov === 'openrouter' && errEnd.isAccountLimit
+          ? "OpenRouter's free account limit is used up. Waiting for reset or another model."
+          : `Paused: ${becauseOf(lim.kind)} (resets around ${untilWords(lim.until)}).`;
+        return { model: null, reason, resumeAt: lim.until };
+      }
+      const md = await agentModel({ spec: `${next.provider}:${next.model}`, slot: next.slot }).catch(() => null);
+      if (!md) return { model: null, reason: 'No backup model available right now.', resumeAt: lim.until };
+      return { model: md, from: modelName(mod), untilText: untilWords(lim.until), because: becauseOf(lim.kind) };
+    },
+    subagent: (name) => { const s = config.subagents ? findSubagent(name, crewNow()) : null; return s ? { id: s.id, label: s.label, type: s.type, role: s.role, spec: s.spec.spec, slot: s.slot } : null; }, userWords: () => turnWords, openUrl: (u) => openUrl(u), creds: (m) => credsFor(m.provider, m.model), allowActions: () => !!config.allowActions, skipAllow: () => !!config.allowActions && !!config.skipAllow, readOnly: rawDirs, image: () => turnImage,
     open: (p) => (process.platform === 'win32' ? winOpen(p) : new Promise((r) => execFile(MAC ? 'open' : 'xdg-open', [p], () => r()))),
     reveal: async (p) => reveal(p),
   },
@@ -1249,7 +1316,17 @@ async function onListCard(part, m) {
   logLine('list_card', { part, op });
 }
 // Every way a request is cancelled is logged with what did it, so a reply that never came can be traced.
-function interruptQuietly(by) { if (busy) { quiet = true; logLine('stopped', { by }); controller?.abort(); } }
+let userAborted = false;
+function cancelQueuedResume() {
+  if (retryInfo?.checkpoint?.id) {
+    resumeCtl.cancel(retryInfo.checkpoint.id);
+    retryInfo = null;
+  }
+}
+function interruptQuietly(by) {
+  cancelQueuedResume();
+  if (busy) { userAborted = true; quiet = true; logLine('stopped', { by }); controller?.abort(); }
+}
 
 // The live block is per-call state, not conversation: never save it.
 const withoutLive = (msgs) => msgs.map((m) => {
@@ -1538,6 +1615,10 @@ const liveCall = createLiveCall({
 // news: the agent ids this system turn passes on.
 const snoozeListenOn = () => VOICE_OK && !!config.voice && !!config.snoozeListen && voiceReady() && !intro;
 async function prompt(text, image = null, note = '', byVoice = false, news = null, listenAfter = false) {
+  if (!intro && !news && /^cancel paused tasks?$/i.test(String(text ?? '').trim())) {
+    const n = cancelPausedTasks();
+    return speakLine(n ? `Cancelled ${n} paused task${n === 1 ? '' : 's'}.` : 'There are no paused tasks right now.');
+  }
   // What they said, word for word, for the handoffs below (a heavy model, a background agent). System lines aren't theirs.
   turnWords = news || intro || String(text).startsWith('(') ? '' : String(text);
   nextMessageLearn(turnWords);
@@ -1550,8 +1631,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   const notReady = await readyAgent();
   // Told once its turn starts, however it goes: the corner and the live state still have the result, so no retries.
   desk.started(news);
-  if (notReady) return say(notReady, 'concerned');
-  busy = true; quiet = false; autoTurn = null;
+  if (notReady) { if (retrying?.checkpoint?.id) resumeCtl.releaseInFlight(retrying.checkpoint.id); return say(notReady, 'concerned'); }
+  busy = true; quiet = false; userAborted = false; autoTurn = null;
   saidPending = true; clearTimeout(saidCap); stir();
   holdWake(true);
   if (!intro && !text.startsWith('(')) activity.asked(text);
@@ -1569,7 +1650,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
   turnVoice = voice;
   if (voice && intro) guideVoices.add(voice.id);
   const spoken = voice && new SpeechText((t) => voice.say(t), speech.localOpts?.());
-  let stalled = false, watch = null, learnAfter = false;
+  let stalled = false, watch = null, learnAfter = false, tracker = null;
   try {
     // Voice: a short first line before a tool ("On it, checking Paris.") is a beat: it's spoken, but not
     // shown, so the card or bubble starts with the answer. It shows after all if no tool follows.
@@ -1612,7 +1693,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const stamped = `[${stampNow()}] ${text}${onScreen ? `\n(${onScreen})` : ''}${along}`;
     const nudge = !agentish && !intro && !news && !handoff ? delegateNote(text, crewNow(), config.delegate) : '';
     const toAgent = agentish ? `${stamped}\n(They asked for an agent: call send_agent.)` : nudge ? `${stamped}\n${nudge}` : stamped;
-    const asked = handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
+    const resumeBlock = retrying?.checkpoint ? buildResumePrompt(retrying.checkpoint, { userName, assistant: lookName(), from: handoff?.from ?? retrying.from, untilText: handoff?.untilText ?? retrying.untilText, because: handoff?.because ?? (retrying.kind ? becauseOf(retrying.kind) : '') }) : '';
+    const asked = resumeBlock ? `${toAgent}\n${resumeBlock}` : handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
     const sent = brief ? `${asked}\n(${brief.note})` : asked;
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
@@ -1637,13 +1719,36 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       if (hold != null) { hold += t; return; }
       reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
     };
+    const trackTask = !intro && !news && !String(text).startsWith('(');
+    tracker = trackTask ? createTaskTracker(taskStore, {
+      id: retrying?.checkpoint?.id,
+      kind: 'chat',
+      request: text,
+      conversation: session?.messages ?? [],
+      plan: retrying?.checkpoint?.plan ?? '',
+      tools: retrying?.checkpoint?.tools ?? [],
+      partialReply: retrying?.checkpoint?.partialReply ?? '',
+      meta: { byVoice, listenAfter },
+    }) : null;
     const ctl = controller;
-    watch = stallWatch(STALL_MS, () => { stalled = true; logLine('stalled', { turn, ms: Date.now() - use.t }); ctl.abort(); });
-    for await (const e of agentEvents(agent.prompt(content))) {
+    const stallLimit = isOpenRouterFree(config.provider, config.model) ? FREE_STALL_MS : STALL_MS;
+    watch = stallWatch(stallLimit, () => { stalled = true; logLine('stalled', { turn, ms: Date.now() - use.t }); ctl.abort(); });
+    let continuations = 0, nextInput = content;
+    while (nextInput != null) {
+      let cutoff = false;
+      const isCont = continuations > 0;
+      const contFilter = isCont ? createContinuationFilter(lastReply) : null;
+      const streamInput = nextInput;
+      nextInput = null;
+      for await (const e of agentEvents(agent.prompt(streamInput))) {
       watch.event(e);
       if (e.type === 'text_delta') {
-        const t = echo.push(thoughts.push(e.text));
+        let t = echo.push(thoughts.push(e.text));
         if (launched) continue;
+        if (contFilter) {
+          t = contFilter.push(t);
+          if (!t) continue;
+        }
         if (hold != null) { hold += t; continue; }
         reply.push(t); if (fresh) { lastReply = ''; fresh = false; } lastReply += t;
       }
@@ -1662,6 +1767,8 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         const seen = (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
         if (seen) lastInput = { session: session?.id, tokens: seen, measured: true };
         use.calls++; use.in += u.inputTokens ?? 0; use.cacheRead += u.cacheRead ?? 0; use.cacheWrite += u.cacheWrite ?? 0; use.out += u.outputTokens ?? 0;
+        if (isOutputTokenCutoff(e)) cutoff = true;
+        if (tracker && lastReply) tracker.setReply(lastReply);
         if (process.env.JARVIS_USAGE) console.error(`[usage] in=${u.inputTokens ?? '?'} cacheRead=${u.cacheRead ?? 0} cacheWrite=${u.cacheWrite ?? 0} out=${u.outputTokens ?? '?'}`);
       }
       else if (e.type === 'thinking_delta') ui({ kind: 'agent', e: { type: 'thinking', text: e.text } });
@@ -1682,6 +1789,10 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         noteTool(e.name);
         logLine('tool', toolLog({ turn, id: e.toolCallId, name: e.name, args: e.args }));
         toolNames.set(e.toolCallId, e.name);
+        if (tracker) {
+          if (e.name === 'plan_steps' && e.args) tracker.setPlan(JSON.stringify(e.args).slice(0, 600));
+          else tracker.toolStart(e.toolCallId, e.name, e.args ?? {});
+        }
         if (process.env.JARVIS_USAGE) { toolT.set(e.toolCallId, Date.now()); console.error(`[tool] ${e.name} ${JSON.stringify(e.args ?? {}).slice(0, 160)}`); }
         ui({ kind: 'agent', e: { type: 'tool', id: e.toolCallId, anim: anim(e.name, e.args ?? {}) } });
         if (activity.start(e.toolCallId, e.name, e.args ?? {})) panel();
@@ -1689,6 +1800,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
         if (toolNames.get(e.toolCallId) === 'send_agent') { if (e.isError) release(); else { launched = true; hold = null; hatching = false; } }
         { const n = toolNames.get(e.toolCallId); if (e.isError) learn.bad++; else if (n !== 'plan_steps' && n !== 'use_skill') learn.ok++; if (n === 'save_skill' && !e.isError) learn.saved = true; }
         activity.end(e.toolCallId, e.isError); panel();
+        if (tracker && toolNames.get(e.toolCallId) !== 'plan_steps') tracker.toolEnd(e.toolCallId, e.result, !!e.isError);
         logLine(e.isError ? 'tool_error' : 'tool_done', { turn, id: e.toolCallId, ms: e.durationMs, result: String(e.result ?? '').replace(/\s+/g, ' ').slice(0, e.isError ? 1000 : 400) });
         if (e.isError && toolNames.get(e.toolCallId) !== 'plan_steps') trail.error(typeof e.result === 'string' ? e.result : '');
         if (process.env.JARVIS_USAGE) console.error(`[tool_end] ${e.isError ? 'ERROR' : 'ok'} ${Date.now() - (toolT.get(e.toolCallId) ?? Date.now())}ms ${String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -1696,8 +1808,24 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
       }
       else if (e.type === 'server_tool_call' && (spoken?.flush(), releaseBeat(true), voice?.beat(), true)) { ui({ kind: 'agent', e: { type: 'tool', id: e.id, anim: anim('web_search', {}) } }); activity.start(e.id, 'web_search', {}); panel(); }
       else if (e.type === 'server_tool_result') { ui({ kind: 'agent', e: { type: 'tool_end', id: e.toolUseId ?? e.id, isError: false } }); activity.end(e.toolUseId ?? e.id, false); panel(); }
+      else if (isOutputTokenCutoff(e)) cutoff = true;
       else if (e.type === 'error') throw e.error;
+      }
+      if (contFilter && !launched) {
+        const tail = contFilter.flush();
+        if (tail) {
+          if (hold != null) hold += tail;
+          else { reply.push(tail); if (fresh) { lastReply = ''; fresh = false; } lastReply += tail; }
+        }
+      }
+      if (cutoff && !controller.signal.aborted && !stalled && continuations < MAX_CONTINUATIONS) {
+        continuations++;
+        tracker?.setReply(lastReply);
+        nextInput = buildContinuePrompt(lastReply);
+      }
     }
+    if (stalled && !userAborted) throw new Error('Model stalled');
+    tracker?.complete();
     doneWriting();
     heldThought();
     if (hold != null) { hold += echo.flush(); release(); }
@@ -1722,26 +1850,37 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     lastFailed = true;
     hatchOff();
     if (controller.signal.aborted) voice?.abort(); else { spoken?.flush(); voice?.end(); }
-    // A usage limit: note when it resets, and carry the request on with the next model that's free. The next model
-    // opens its reply by saying so (the handoff note), so they're told in its own voice.
-    const lim = controller.signal.aborted || stalled || config.provider === 'local' || !(config.hybrid || config.backups) ? null : limitFrom(err);
-    if (lim) {
-      // A model that's gone from the account is skipped on its own; anything else takes its whole platform out for a while.
-      limits.mark(lim.kind === 'missing' ? `${config.provider}:${config.model}` : config.provider, lim.until, lim.kind);
-      logLine('limit', { provider: config.provider, model: config.model, kind: lim.kind, until: lim.until });
-      if (retryCount < 2 && firstFree(chainOrder(), limits).pick) {
-        retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, from: modelName(config.model), untilText: untilWords(lim.until), kind: lim.kind, count: retryCount + 1 } };
-      }
+    // Checkpoint progress and auto-switch when possible, or pause the task on disk for ANY error (never delete unfinished work).
+    const outcome = handlePromptError({
+      err,
+      tracker,
+      lastReply,
+      stalled,
+      aborted: controller.signal.aborted,
+      userAborted,
+      config,
+      limits,
+      chainOrder,
+      retryCount,
+      modelName,
+      schedulePausedResume,
+      onPanel: () => { if (panelOpen) panel(); },
+      log: logLine,
+    });
+    const pausedMsg = outcome.pausedMsg;
+    if (outcome.action === 'retry' && outcome.retryInfo) {
+      retryNext = { text, image, note, byVoice, listenAfter, news, info: { text, ...outcome.retryInfo } };
     }
     if (retryNext) ui({ kind: 'agent', e: { type: 'done' } });
     else if (controller.signal.aborted && quiet) ui({ kind: 'agent', e: { type: 'done' } });
     else {
-      const msg = stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : aloud(problem('reply', err, { who: PROVIDER_LABELS[config.provider] }));
+      const msg = pausedMsg ?? (stalled ? stallMessage() : controller.signal.aborted ? 'Okay, stopping.' : config.provider === 'openrouter' && isOpenRouterAccountLimit(err) ? "OpenRouter's free request limit for your account is used up. Wait for it to reset, or pick another provider." : aloud(problem('reply', err, { who: PROVIDER_LABELS[config.provider] })));
       console.error('prompt failed', err);
       ui({ kind: 'agent', e: { type: 'error', message: msg, speech: voice?.id ?? null } });
     }
   } finally {
     watch?.stop();
+    if (!retryNext && (tracker?.id || retrying?.checkpoint?.id)) resumeCtl.releaseInFlight(tracker?.id ?? retrying?.checkpoint?.id);
     busy = false; turnVoice = null; turnImage = null;
     stir(); saidCap = setTimeout(() => { saidPending = false; stir(); }, 90_000);
     // A tool cut off by Stop never reports back: end its tag too, or the Sidekick kept showing it ("looking at
@@ -1760,7 +1899,7 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     enqueue(r.text, { image: r.image, note: r.note, byVoice: r.byVoice, listenAfter: r.listenAfter, news: r.news });
   }
 }
-const STALL_MS = 120_000;
+const STALL_MS = 120_000, FREE_STALL_MS = 45_000;
 const stallMessage = () => `${PROVIDER_LABELS[config.provider] ?? 'The AI'} stopped answering for two minutes, so I gave up on that one. Ask me again?`;
 
 // ---------- asking the user (input bubble in the overlay) ----------
@@ -2383,6 +2522,10 @@ function voiceHubState() {
     activeProvider: config.provider || '',
     activeModel: config.model || '',
     openRouterSignedIn: !!signedIn.get('openrouter'),
+    pausedTasks: [
+      ...taskStore.listPaused('chat').map((t) => ({ id: t.id, kind: 'chat', request: t.request, reason: t.reason, resumeAt: t.resumeAt })),
+      ...(typeof agents?.list === 'function' ? agents.list().filter((a) => a.state === 'paused').map((a) => ({ id: a.id, kind: 'agent', request: a.title || a.brief, reason: a.reason, resumeAt: a.resumeAt })) : []),
+    ],
   };
 }
 
@@ -2449,6 +2592,13 @@ async function onVoiceHub(m) {
       saveConfig();
       menu();
       panelNote(`Switched to OpenRouter model: ${res.info.id}`);
+      tryResumePausedTasks();
+    } else if (m.op === 'resume_paused_task') {
+      if (tryResumePausedTasks(m.id || null)) panelNote('Resuming paused task.');
+      else panelNote('No available model yet—pick another model or wait for the limit to reset.', true);
+    } else if (m.op === 'cancel_paused_task') {
+      const n = cancelPausedTasks(m.id || null);
+      panelNote(n ? 'Paused task cancelled.' : 'No paused task found.');
     } else if (m.op === 'remove_openrouter_model') {
       const id = String(m.modelId ?? '').trim();
       config.customOpenRouterModels = (config.customOpenRouterModels ?? []).filter((x) => x !== id);
@@ -2743,7 +2893,7 @@ function switchVoiceMode(mode) {
 async function onMenu(id, via) {
   if (id === 'show') ui({ kind: 'summon', show: true });
   else if (id === 'ask') await typeToAsk();
-  else if (id === 'stop') { const cancelled = busy; if (busy) logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
+  else if (id === 'stop') { const cancelled = busy; cancelQueuedResume(); if (busy) { userAborted = true; logLine('stopped', { by: via === 'esc' ? 'esc' : 'stop' }); } endIntro(); controller?.abort(); speech.stop(); ink.stop(cancelled); }
   else if (id === 'new') {
     endIntro();
     freshSession('new'); menu();
@@ -2815,6 +2965,7 @@ async function onMenu(id, via) {
     const small = p === 'local' && !config.lite && isSmallModel(config.model);
     say(`Switched to ${getModel(config.model)?.name ?? config.model}.${small ? ' It looks like a small model, so Lite mode may suit it better: switch it on on the Model page.' : ''}`, small ? 'concerned' : 'happy');
     if (small) panelNote('A small model like this works best with Lite mode on (just below).');
+    tryResumePausedTasks();
     if (p === 'local') measureLocal(config.model).catch(() => {});
   } else if (id.startsWith('write:') && HOTKEYS_OK) keysFromPanel({ write: id === 'write:off' ? 'off' : id.slice(6).split('+') }); // #65
   else if (id.startsWith('talk:') && HOTKEYS_OK) keysFromPanel({ talk: id.slice(5).split('+') });
@@ -3324,6 +3475,9 @@ if (signedIn.get('local')) await syncLocal();
 await catalogs.load();
 ensureModel();
 refreshCatalogs();
+refreshOpenRouterFreeCatalog();
+resumeCtl.recoverOnStartup();
+setTimeout(() => { tryResumePausedTasks(); }, 1500).unref?.();
 // The first request after launch gets a warm Claude Code too.
 if (config.onboarded) warmUp();
 // Due commitments turn into a nudge, but only when Sidekick isn't mid-conversation.

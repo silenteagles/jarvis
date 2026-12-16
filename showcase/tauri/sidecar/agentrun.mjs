@@ -14,6 +14,8 @@ import { agentEvents } from './agentstream.mjs';
 import { createTools } from './tools.mjs';
 import { guardTools } from './loopguard.mjs';
 import { agentSystem, checkFinish, steersAfterTurn, toolsFor } from './agents.mjs';
+import { isOpenRouterAccountLimit, limitFrom } from './limits.mjs';
+import { MAX_CONTINUATIONS, buildContinuePrompt, isOutputTokenCutoff, redactSecrets } from './taskresume.mjs';
 
 // stdout isn't the app's protocol here, but the sidecar only reads stderr from this process.
 console.log = console.info = (...a) => console.error(...a);
@@ -41,16 +43,24 @@ function steer(text) {
   else queued.push(t);
 }
 
+let latestCheckpoint = null;
 process.on('message', (m) => {
-  if (m?.t === 'start' && !started) { started = true; run(m).catch((e) => end(false, String(e?.message ?? e).slice(0, 300))); }
+  if (m?.t === 'start' && !started) {
+    started = true;
+    run(m).catch((e) => end(false, String(e?.message ?? e).slice(0, 300), {
+      limit: limitFrom(e),
+      isAccountLimit: isOpenRouterAccountLimit(e),
+      checkpoint: latestCheckpoint,
+    }));
+  }
   else if (m?.t === 'reply') { const r = waiting.get(m.id); waiting.delete(m.id); r?.(m.value ?? null); }
   else if (m?.t === 'steer' && typeof m.text === 'string') steer(m.text.slice(0, 4000));
   else if (m?.t === 'allow') allow = !!m.on;
 });
 
-function end(ok, error) {
+function end(ok, error, extra = {}) {
   clearInterval(beat);
-  send({ t: 'end', ok, ...(error ? { error } : {}) }, () => process.exit(0));
+  send({ t: 'end', ok, ...(error ? { error } : {}), ...extra }, () => process.exit(0));
 }
 const beat = setInterval(() => send({ t: 'beat' }), 15_000);
 send({ t: 'beat' });
@@ -129,17 +139,53 @@ async function run({ agent: a, model: md, content }) {
     });
   }
 
-  let lastTick = 0, outOfTurns = false;
+  const cp = {
+    request: String(a.request || a.brief || '').slice(0, 2000),
+    plan: String(a.priorCheckpoint?.plan || ''),
+    tools: Array.isArray(a.priorCheckpoint?.tools) ? [...a.priorCheckpoint.tools] : [],
+    partialReply: String(a.priorCheckpoint?.partialReply || ''),
+  };
+  const pushCp = () => {
+    latestCheckpoint = redactSecrets({ ...cp, tools: [...cp.tools], partialReply: cp.partialReply.slice(-6000) });
+    send({ t: 'checkpoint', checkpoint: latestCheckpoint });
+  };
+  pushCp();
+
+  let lastTick = 0, outOfTurns = false, continuations = 0;
   const tick = () => { const n = Date.now(); if (n - lastTick > 5000) { lastTick = n; send({ t: 'tick' }); } };
   const once = async (input) => {
+    let cutoff = false;
     for await (const e of agentEvents(agent.prompt(input))) {
-      if (e.type === 'text_delta' || e.type === 'thinking_delta' || e.type === 'toolcall_delta') tick();
-      else if (e.type === 'tool_call_start') send({ t: 'tool', name: e.name });
-      else if (e.type === 'tool_call_end') tick();
-      else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
-      else if (e.type === 'turn_end') { const u = e.usage ?? {}; send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } }); }
+      if (e.type === 'text_delta') {
+        tick();
+        if (typeof e.text === 'string') cp.partialReply = (cp.partialReply + e.text).slice(-6000);
+      } else if (e.type === 'thinking_delta' || e.type === 'toolcall_delta') tick();
+      else if (e.type === 'tool_call_start') {
+        send({ t: 'tool', name: e.name });
+        if (e.name === 'plan' && e.args?.now) cp.plan = String(e.args.now).slice(0, 120);
+        else if (e.name !== 'finish') cp.tools.push({ id: String(e.toolCallId || `c${cp.tools.length + 1}`), name: e.name, args: redactSecrets(e.args ?? {}), status: 'unclear', result: '' });
+        pushCp();
+      } else if (e.type === 'tool_call_end') {
+        tick();
+        const entry = cp.tools.findLast((x) => x.id === String(e.toolCallId));
+        if (entry) {
+          entry.status = e.isError ? 'error' : 'done';
+          entry.result = String(typeof e.result === 'string' ? e.result : JSON.stringify(e.result ?? '')).slice(0, 500);
+          pushCp();
+        }
+      } else if (e.type === 'server_tool_call') send({ t: 'tool', name: 'web_search' });
+      else if (e.type === 'turn_end') {
+        const u = e.usage ?? {};
+        send({ t: 'turn', usage: { in: (u.inputTokens ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), out: u.outputTokens ?? 0 } });
+        if (isOutputTokenCutoff(e)) cutoff = true;
+        pushCp();
+      } else if (isOutputTokenCutoff(e)) cutoff = true;
       else if (e.type === 'max_turns') outOfTurns = true;
       else if (e.type === 'error') throw e.error;
+    }
+    if (cutoff && !result && !outOfTurns && continuations < MAX_CONTINUATIONS) {
+      continuations++;
+      await once(buildContinuePrompt(cp.partialReply));
     }
   };
   await once(content);
@@ -147,5 +193,5 @@ async function run({ agent: a, model: md, content }) {
   while (queued.length && !outOfTurns) await once(queued.splice(0).join('\n'));
   if (!result && !outOfTurns) await once('(You stopped without calling finish. Call finish now with what you made. If you couldn\'t make it, finish with an outcome that says so in plain words.)');
   if (result) return end(true);
-  end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result');
+  end(false, outOfTurns ? `Used all its ${common.maxTurns} turns` : 'Ended without a result', { checkpoint: latestCheckpoint });
 }

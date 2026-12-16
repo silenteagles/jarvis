@@ -1331,7 +1331,16 @@
               v.customTtsKeySaved ? link('Remove key', () => send({ type: 'voicehub', op: 'remove_custom_tts_key' }), { k: 'vhrmkey', danger: true }) : null)),
         ];
 
+    const pausedTasks = Array.isArray(v.pausedTasks) ? v.pausedTasks : [];
+    const pausedGroup = pausedTasks.length ? group('Paused Tasks', 'Saved on disk after hitting limits. Resumes automatically when a model is free, or control below.', null,
+      ...pausedTasks.map((pt) => el('div', { className: 'setting' },
+        el('span', {}, `${pt.kind === 'agent' ? 'Agent' : 'Task'}: ${(pt.request || '').slice(0, 60)}`, el('small', { className: 'wrap late', textContent: pt.reason || 'Waiting for an available model' })),
+        el('span', { className: 'links' },
+          btn('Resume', () => send({ type: 'voicehub', op: 'resume_paused_task', id: pt.id }), { k: `vhres:${pt.id}`, kind: 'primary' }),
+          link('Cancel', () => send({ type: 'voicehub', op: 'cancel_paused_task', id: pt.id }), { k: `vhcan:${pt.id}`, danger: true }))))) : null;
+
     return [
+      ...(pausedGroup ? [pausedGroup] : []),
       group('Voice Hub', 'Simple 2-step setup: pick how Jarvis speaks, then pick a free OpenRouter AI model.', null,
         el('div', { className: 'setting' },
           el('span', {}, 'Active voice', el('small', { className: 'wrap ok', textContent: activeLabel })),
