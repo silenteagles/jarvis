@@ -1694,8 +1694,9 @@ async function prompt(text, image = null, note = '', byVoice = false, news = nul
     const nudge = !agentish && !intro && !news && !handoff ? delegateNote(text, crewNow(), config.delegate) : '';
     const toAgent = agentish ? `${stamped}\n(They asked for an agent: call send_agent.)` : nudge ? `${stamped}\n${nudge}` : stamped;
     const resumeBlock = retrying?.checkpoint ? buildResumePrompt(retrying.checkpoint, { userName, assistant: lookName(), from: handoff?.from ?? retrying.from, untilText: handoff?.untilText ?? retrying.untilText, because: handoff?.because ?? (retrying.kind ? becauseOf(retrying.kind) : '') }) : '';
-    const asked = resumeBlock ? `${toAgent}\n${resumeBlock}` : handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
-    const sent = brief ? `${asked}\n(${brief.note})` : asked;
+    const asked = handoff ? `${toAgent}\n${handoffNote({ userName, assistant: lookName(), reason: handoff.reason, from: handoff.from, kind: handoff.kind, words: turnWords, untilText: handoff.untilText, because: handoff.because })}` : toAgent;
+    const askedWithResume = resumeBlock ? `${toAgent}\n${resumeBlock}` : asked;
+    const sent = brief ? `${askedWithResume}\n(${brief.note})` : askedWithResume;
     // An area snap rides along as an image in the same message.
     const content = image ? [{ type: 'text', text: `${sent}\n(Attached: the area of the screen I ${note ? 'marked' : 'selected'}.${note ? ` ${note}` : ''})` }, image] : sent;
     lastReply = ''; lastFailed = false; lastInput = null;
