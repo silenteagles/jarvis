@@ -72,6 +72,7 @@ import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skill
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { createTelegramBridge } from './telegram.mjs';
+import { CUSTOM_TTS_PRESETS, CUSTOM_TTS_SECRET, FREE_OPENROUTER_PRESETS, VOICEHUB_PROVIDERS, customOpenRouterModelInfo, validateTtsUrl } from './voicehub.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -157,6 +158,13 @@ const DEFAULTS = {
   telegramTokenSaved: false,
   telegramPasswordSaved: false,
   telegramAuthTimeoutMin: 30,
+  winFreeVoice: 'default',
+  winFreeRate: 1,
+  customTtsUrl: '',
+  customTtsModel: 'gpt-4o-mini-tts',
+  customTtsVoice: 'alloy',
+  customTtsKeySaved: false,
+  customOpenRouterModels: [],
 };
 const LINUX = process.platform === 'linux';
 // Linux: "x11" or "wayland" (the app says which). Wayland keeps apps from seeing the pointer over other apps and
@@ -249,6 +257,8 @@ const TTS = {
   gemini: { id: 'gemini', name: 'Gemini', secret: 'gemini-tts', site: 'aistudio.google.com' },
   // On this computer: no key, never falls back to a paid service when it isn't running.
   voicestudio: { id: 'voicestudio', name: 'VoiceStudio', local: true },
+  winfree: { id: 'winfree', name: 'Free Windows Voice', keyless: true },
+  customtts: { id: 'customtts', name: 'Custom TTS API', secret: CUSTOM_TTS_SECRET, custom: true },
 };
 const tts = () => TTS[config.tts] ?? TTS.fish;
 // Which have a key to speak with: 'own' (saved for the voice), 'shared' (Gemini only: the AI's Gemini key, from the
@@ -272,6 +282,7 @@ let voiceProblemAt = 0;
 // and model's are only made once.
 const BEAT_DIR = path.join(DATA_DIR, 'beats');
 const speech = createSpeaker({
+  providers: VOICEHUB_PROVIDERS,
   beatStore: { read: (name) => readJson(path.join(BEAT_DIR, `${name}.json`)), write: (name, data) => writeJson(path.join(BEAT_DIR, `${name}.json`), data) },
   emit: (m) => ui(m),
   log: (kind, data) => logLine(kind, data),
@@ -297,10 +308,21 @@ async function syncGeminiVoiceKey() {
   else ttsKeys.gemini = (await voiceKey('gemini').catch(() => [null, false]))[1];
 }
 // Point the speaker at a service, with its voice and model. Its key is set after (a change of service clears it).
+function customTtsKeyPayload(rawKey) {
+  if (!config.customTtsUrl) return null;
+  return JSON.stringify({
+    url: config.customTtsUrl,
+    apiKey: rawKey || '',
+    model: config.customTtsModel || 'gpt-4o-mini-tts',
+    voice: config.customTtsVoice || 'alloy',
+  });
+}
 function aimSpeaker(id) {
   speech.setProvider(id);
   speech.setStudioSpeak?.(config.studioSpeak); // how much VoiceStudio says out loud
   if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
+  else if (id === 'winfree') { speech.setVoice(config.winFreeVoice || 'default'); speech.setModel(`rate:${config.winFreeRate ?? 1}`); }
+  else if (id === 'customtts') { speech.setVoice(config.customTtsVoice || 'alloy'); speech.setModel('custom'); }
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
   else { speech.setVoice(lookVoice()); speech.setModel(config.fishModel); }
 }
@@ -308,6 +330,14 @@ function aimSpeaker(id) {
 async function useTts(id, key) {
   aimSpeaker(id);
   if (TTS[id]?.local) return;
+  if (id === 'winfree') { speech.setKey('winfree'); return; }
+  if (id === 'customtts') {
+    const k = key !== undefined ? key : (config.customTtsKeySaved ? await secrets.get(CUSTOM_TTS_SECRET).catch(() => null) : '');
+    ttsKeys.customtts = k ? 'own' : false;
+    const payload = customTtsKeyPayload(k);
+    if (speech.provider === 'customtts') speech.setKey(payload);
+    return;
+  }
   if (key === undefined) [key, ttsKeys[id]] = await voiceKey(id).catch(() => [null, false]);
   if (speech.provider === id) speech.setKey(key);
 }
@@ -317,6 +347,14 @@ aimSpeaker(tts().id);
 const voiceKeysLoaded = retryLoad(async () => {
   for (const t of Object.values(TTS)) {
     if (t.local) continue;
+    if (t.keyless) { if (t === tts() && !speech.on) speech.setKey('winfree'); continue; }
+    if (t.custom) {
+      const raw = config.customTtsKeySaved ? await secrets.get(CUSTOM_TTS_SECRET).catch(() => null) : '';
+      ttsKeys.customtts = raw ? 'own' : false;
+      const payload = customTtsKeyPayload(raw);
+      if (payload && t === tts() && !speech.on) speech.setKey(payload);
+      continue;
+    }
     const [k, kind] = await voiceKey(t.id); // throws while the keychain can't be read, and is tried again later
     ttsKeys[t.id] = kind;
     if (k && t === tts() && !speech.on) speech.setKey(k);
@@ -2312,6 +2350,96 @@ function brainState() {
 }
 // The page's messages: check (the status of each location typed, and what root holds), save (an existing folder,
 // with any location chosen by hand) and create (a new one: folders and starter files, never over a file).
+function registerPinnedOpenRouterModels() {
+  const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
+  const infos = list.map(customOpenRouterModelInfo).filter(Boolean);
+  if (infos.length) registerCustomModels(infos);
+}
+registerPinnedOpenRouterModels();
+
+function voiceHubState() {
+  return {
+    activeTts: tts().id,
+    replies: config.replies,
+    winFreeVoice: config.winFreeVoice || 'default',
+    winFreeRate: Number(config.winFreeRate ?? 1),
+    customTtsUrl: config.customTtsUrl || '',
+    customTtsModel: config.customTtsModel || 'gpt-4o-mini-tts',
+    customTtsVoice: config.customTtsVoice || 'alloy',
+    customTtsKeySaved: !!config.customTtsKeySaved,
+    ttsPresets: CUSTOM_TTS_PRESETS,
+    freeOpenRouterPresets: FREE_OPENROUTER_PRESETS,
+    customOpenRouterModels: Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [],
+    activeProvider: config.provider || '',
+    activeModel: config.model || '',
+    openRouterSignedIn: !!signedIn.get('openrouter'),
+  };
+}
+
+async function onVoiceHub(m) {
+  try {
+    if (m.op === 'use_winfree') {
+      if (typeof m.voice === 'string') config.winFreeVoice = m.voice.trim().slice(0, 80) || 'default';
+      if (m.rate !== undefined) config.winFreeRate = Math.max(-5, Math.min(6, Math.round(Number(m.rate) || 1)));
+      config.tts = 'winfree';
+      config.replies = 'voice';
+      saveConfig();
+      await useTts('winfree');
+      panelNote('Free Windows Voice activated (offline, unlimited).');
+    } else if (m.op === 'save_custom_tts') {
+      const v = validateTtsUrl(m.url);
+      if (!v.ok) return panelNote(v.error, true);
+      config.customTtsUrl = v.url;
+      config.customTtsModel = String(m.model ?? '').trim().slice(0, 120) || 'gpt-4o-mini-tts';
+      config.customTtsVoice = String(m.voice ?? '').trim().slice(0, 120) || 'alloy';
+      const rawKey = typeof m.key === 'string' ? m.key.trim().slice(0, 500) : '';
+      if (rawKey) {
+        await secrets.set(CUSTOM_TTS_SECRET, rawKey);
+        config.customTtsKeySaved = true;
+      }
+      if (m.activate !== false) {
+        config.tts = 'customtts';
+        config.replies = 'voice';
+      }
+      saveConfig();
+      await useTts('customtts', rawKey || undefined);
+      panelNote(`Custom TTS saved (${config.customTtsModel} / ${config.customTtsVoice}).`);
+    } else if (m.op === 'remove_custom_tts_key') {
+      await secrets.delete(CUSTOM_TTS_SECRET).catch(() => {});
+      config.customTtsKeySaved = false;
+      saveConfig();
+      if (config.tts === 'customtts') await useTts('customtts', '');
+      panelNote('Custom TTS API key removed.');
+    } else if (m.op === 'test_voice') {
+      if (config.replies !== 'voice') { config.replies = 'voice'; saveConfig(); }
+      const r = await speech.probe('Hello, this is Jarvis speaking from Voice Hub.');
+      if (!r?.ok) panelNote(r?.message || 'Voice test failed. Check your endpoint or key.', true);
+      else { say('Voice Hub is working.', 'happy'); panelNote('Voice test succeeded.'); }
+    } else if (m.op === 'use_openrouter_model') {
+      const info = customOpenRouterModelInfo(m.modelId);
+      if (!info) return panelNote('Enter a valid OpenRouter model ID (like meta-llama/llama-3.3-70b-instruct:free).', true);
+      const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
+      if (!list.includes(info.id)) config.customOpenRouterModels = [...list, info.id].slice(-20);
+      registerCustomModels([info]);
+      config.provider = 'openrouter';
+      config.model = info.id;
+      agentStale = true;
+      saveConfig();
+      menu();
+      panelNote(`Switched to OpenRouter model: ${info.id}`);
+    } else if (m.op === 'remove_openrouter_model') {
+      const id = String(m.modelId ?? '').trim();
+      config.customOpenRouterModels = (config.customOpenRouterModels ?? []).filter((x) => x !== id);
+      saveConfig();
+      panelNote(`Removed ${id} from pinned models.`);
+    }
+  } catch (e) {
+    panelNote(String(e?.message ?? e), true);
+  } finally {
+    panel();
+  }
+}
+
 async function onTelegram(m) {
   try {
     if (m.op === 'save_token') {
@@ -2429,7 +2557,7 @@ function panelState() {
       mics: mics.list, mic: config.mic ?? '', micAuto: mics.list.find((x) => x.id === mics.auto)?.name ?? '',
       download: NEEDS_MODEL && config.voice && !voiceReady() ? { status: voiceModel.status, pct: voiceModel.total ? Math.floor((voiceModel.done / voiceModel.total) * 100) : 0, size: sizeLabel() } : null,
     } : null,
-    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), telegram: telegram.status(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
+    sound: !!config.sound, actions: !!config.allowActions, skipAllow: !!config.skipAllow, lite: !!config.lite, hybrid: { on: !!config.hybrid, jobs: JOB_KINDS.map((j) => ({ ...j, value: parseSpec(config.heavy?.[j.kind])?.spec ?? '' })), active: routed?.spec ?? '' }, subagents: { on: !!config.subagents, delegate: DELEGATE_MODES.includes(config.delegate) ? config.delegate : 'ask', codex: { ...codexState, models: codexModels(codexState) }, crew: SUBAGENTS.map((s) => { const c = activeCrew(config.crew, crewRunnable, hybridActive() ? config.heavy : null).find((x) => x.id === s.id); return { id: s.id, label: s.label, hint: s.hint, value: parseSpec(config.crew?.[s.id])?.spec ?? '', via: c?.via ?? '', uses: c?.spec.spec ?? '' }; }) }, efforts: Object.fromEntries(SLOTS.map((k) => [k, config.efforts?.[k] ?? ''])), fallbacks: { on: !!config.backups, slots: [0, 1].map((i) => parseSpec(config.fallbacks?.[i])?.spec ?? ''), limited: limits.list().filter((l) => !l.key.includes(':') && (isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? l.key, until: l.until })), unavailable: limits.list().filter((l) => !(isQuota(l.kind) || l.kind === 'busy')).map((l) => ({ label: PROVIDER_LABELS[l.key] ?? modelName(l.key.split(':').slice(1).join(':')) ?? l.key, why: becauseOf(l.kind), until: l.until })), using: routed && /^backup/.test(routed.slot ?? '') ? routed.spec : '' }, notch: notchMode(), notchReal: notchScreen, brief: { on: !!config.morningBrief, todoist: !!config.briefTodoist, canTodoist: HANDS_OK }, focus: HANDS_OK ? { until: focusBlock?.until ?? null, task: focusBlock?.task ?? '', list: distractionList(), custom: !!config.distractions } : null, sync: { dir: config.syncDir || '', at: syncInfo.at, error: syncInfo.error, paused: !!syncInfo.paused }, secondBrain: brainState(), telegram: telegram.status(), voiceHub: voiceHubState(), gameMode: HANDS_OK ? config.gameSidebar !== false : null,
     login: login.supported ? { on: login.on } : null,
     update: { available: update.available, installing: update.installing, checking: update.checking, result: update.result, page: update.page, done: update.done },
     intro: !!intro,
@@ -3133,6 +3261,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   // Copy details: the last error someone saw, with the version and OS, scrubbed (never other text).
   else if (m.type === 'secondbrain') onSecondBrain(m);
   else if (m.type === 'telegram') onTelegram(m).catch((e) => console.error('telegram', e));
+  else if (m.type === 'voicehub') onVoiceHub(m).catch((e) => console.error('voicehub', e));
   else if (m.type === 'copy_problem') copyProblem(m.from).catch((e) => console.error('copy problem', e));
   // The shell's answers to what tools asked of it (Linux screenshots and copying).
   else if (m.type === 'screenshot_done' || m.type === 'clipboard_done') shellAnswer(m);

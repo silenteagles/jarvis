@@ -1230,7 +1230,125 @@
     ];
   }
 
-  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, telegram: telegramPage, whatsnew: whatsNewPage };
+  // ---------------------------------------------------------------- Voice Hub
+  function voiceHubPage() {
+    const v = state.voiceHub ?? {};
+    ui.vh ??= {
+      winVoice: v.winFreeVoice || 'default',
+      winRate: Number(v.winFreeRate ?? 1),
+      url: v.customTtsUrl || '',
+      model: v.customTtsModel || 'gpt-4o-mini-tts',
+      voice: v.customTtsVoice || 'alloy',
+      key: '',
+      orModel: '',
+      syncedUrl: v.customTtsUrl || '',
+    };
+    if (ui.vh.syncedUrl !== (v.customTtsUrl || '')) {
+      ui.vh.url = v.customTtsUrl || '';
+      ui.vh.model = v.customTtsModel || 'gpt-4o-mini-tts';
+      ui.vh.voice = v.customTtsVoice || 'alloy';
+      ui.vh.syncedUrl = v.customTtsUrl || '';
+    }
+    const activeLabel = v.activeTts === 'winfree'
+      ? 'Free Windows Voice (offline, unlimited)'
+      : v.activeTts === 'customtts'
+        ? `Custom TTS API (${v.customTtsModel || 'custom'} / ${v.customTtsVoice || 'alloy'})`
+        : `${v.activeTts || 'default'} (${v.replies === 'voice' ? 'Voice on' : 'Text only'})`;
+    const presets = Array.isArray(v.ttsPresets) ? v.ttsPresets : [];
+    const orPresets = Array.isArray(v.freeOpenRouterPresets) ? v.freeOpenRouterPresets : [];
+    const pinnedOr = Array.isArray(v.customOpenRouterModels) ? v.customOpenRouterModels : [];
+
+    const winVoiceInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-winvoice', type: 'text', value: ui.vh.winVoice,
+      placeholder: 'default (or e.g. Microsoft David Desktop)',
+      'aria-label': 'Windows voice name', autocomplete: 'off', spellcheck: false, maxLength: 80,
+      on: { input: (e) => { ui.vh.winVoice = e.target.value; } },
+    }));
+    const urlInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-url', type: 'text', value: ui.vh.url,
+      placeholder: 'https://velona.in/gateway/v1/audio/speech',
+      'aria-label': 'Custom TTS endpoint URL', autocomplete: 'off', spellcheck: false, maxLength: 300,
+      on: { input: (e) => { ui.vh.url = e.target.value; } },
+    }));
+    const modelInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-model', type: 'text', value: ui.vh.model,
+      placeholder: 'Model ID (e.g. gpt-4o-mini-tts, eleven_flash_v2_5, kokoro)',
+      'aria-label': 'Custom TTS model ID', autocomplete: 'off', spellcheck: false, maxLength: 120,
+      on: { input: (e) => { ui.vh.model = e.target.value; } },
+    }));
+    const voiceInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-voice', type: 'text', value: ui.vh.voice,
+      placeholder: 'Voice ID (e.g. alloy, af_heart, or ElevenLabs voice ID)',
+      'aria-label': 'Custom TTS voice ID', autocomplete: 'off', spellcheck: false, maxLength: 120,
+      on: { input: (e) => { ui.vh.voice = e.target.value; } },
+    }));
+    const keyInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-key', type: 'password', value: ui.vh.key,
+      placeholder: v.customTtsKeySaved ? 'API key saved in OS keychain (paste to replace)' : 'API key (optional for local servers)',
+      'aria-label': 'Custom TTS API key', autocomplete: 'off', spellcheck: false, maxLength: 300,
+      on: { input: (e) => { ui.vh.key = e.target.value; } },
+    }));
+    const orInput = el('span', { className: 'px field' }, el('input', {
+      id: 'vh-ormodel', type: 'text', value: ui.vh.orModel,
+      placeholder: 'Any OpenRouter model ID (e.g. meta-llama/llama-3.3-70b-instruct:free)',
+      'aria-label': 'Custom OpenRouter model ID', autocomplete: 'off', spellcheck: false, maxLength: 120,
+      on: { input: (e) => { ui.vh.orModel = e.target.value; } },
+    }));
+
+    return [
+      group('Voice Hub', 'Use Free Windows Voice, any custom TTS API key, and any OpenRouter :free model.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Active voice', el('small', { className: 'wrap ok', textContent: activeLabel })),
+          el('span', { className: 'links' },
+            btn('Test voice', () => send({ type: 'voicehub', op: 'test_voice' }), { k: 'vhtest' })))),
+      group('Free Windows Voice (Zero API Key)', 'Runs offline on your Windows PC. Fast, unlimited, and completely free.', null,
+        el('div', { className: 'keyform' }, winVoiceInput),
+        picks('Speed', [['-1', 'Slower'], ['0', 'Normal'], ['1', 'Brisk'], ['2', 'Fast']], String(ui.vh.winRate), (val) => { ui.vh.winRate = Number(val); render('vhrate'); }, 'vhrate'),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Offline Windows speech', el('small', { textContent: 'Pair with an OpenRouter :free model for a 100% free Jarvis.' })),
+          btn(v.activeTts === 'winfree' ? 'Save & Keep Active' : 'Use Free Voice', () => send({
+            type: 'voicehub', op: 'use_winfree', voice: ui.vh.winVoice.trim() || 'default', rate: ui.vh.winRate,
+          }), { k: 'vhwinfree', kind: 'primary' }))),
+      group('Any Voice API (Custom TTS)', 'Plug in Velona TTS, OpenAI, Groq, ElevenLabs, or local Kokoro/Piper with your own key.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Quick presets'),
+          el('span', { className: 'links' }, presets.map((p) => link(p.label, () => {
+            ui.vh.url = p.url; ui.vh.model = p.model; ui.vh.voice = p.voice; render();
+          }, { k: `vhpre:${p.id}` })))),
+        el('div', { className: 'keyform' }, urlInput),
+        el('div', { className: 'keyform' }, modelInput, voiceInput),
+        el('div', { className: 'keyform' }, keyInput),
+        el('div', { className: 'setting' },
+          el('span', {}, v.customTtsKeySaved ? 'Key saved encrypted in Windows keychain' : 'No key saved yet'),
+          el('span', { className: 'links' },
+            btn('Save & Use Custom Voice', () => {
+              if (!ui.vh.url.trim()) return;
+              send({
+                type: 'voicehub', op: 'save_custom_tts',
+                url: ui.vh.url.trim(), model: ui.vh.model.trim(), voice: ui.vh.voice.trim(), key: ui.vh.key.trim(), activate: true,
+              });
+              ui.vh.key = '';
+            }, { k: 'vhsavecustom', kind: 'primary' }),
+            v.customTtsKeySaved ? link('Remove key', () => send({ type: 'voicehub', op: 'remove_custom_tts_key' }), { k: 'vhrmkey', danger: true }) : null))),
+      group('OpenRouter Free & Custom Models', 'Use any OpenRouter :free or custom model ID right away, even if hidden from the default list.', null,
+        el('div', { className: 'setting' },
+          el('span', {}, 'Current AI model', el('small', { textContent: v.activeModel ? `${v.activeProvider} / ${v.activeModel}` : 'None selected' })),
+          el('small', { className: v.openRouterSignedIn ? 'ok' : 'late', textContent: v.openRouterSignedIn ? 'OpenRouter connected' : 'Add OpenRouter key in Model → Accounts first' })),
+        el('div', { className: 'setting' },
+          el('span', {}, 'Free quick picks'),
+          el('span', { className: 'links' }, orPresets.map((m) => link(m.label, () => send({ type: 'voicehub', op: 'use_openrouter_model', modelId: m.id }), { k: `vhor:${m.id}` })))),
+        el('div', { className: 'keyform' }, orInput, btn('Use model', () => {
+          if (!ui.vh.orModel.trim()) return;
+          send({ type: 'voicehub', op: 'use_openrouter_model', modelId: ui.vh.orModel.trim() });
+          ui.vh.orModel = '';
+        }, { k: 'vhuseor', kind: 'primary' })),
+        pinnedOr.length ? el('div', { className: 'setting' },
+          el('span', {}, 'Pinned custom models', el('small', { className: 'wrap', textContent: pinnedOr.join(', ') })),
+          el('span', { className: 'links' }, pinnedOr.map((id) => link(`Use ${id.split('/').pop()}`, () => send({ type: 'voicehub', op: 'use_openrouter_model', modelId: id }), { k: `vhpin:${id}` })))) : null),
+    ];
+  }
+
+  const PANES = { home, memory, abilities: abilitiesPage, model: modelPage, appearance: appearancePage, speaking: speakingPage, listening: listeningPage, shortcuts: shortcutsPage, general: generalPage, secondbrain: secondBrainPage, telegram: telegramPage, voicehub: voiceHubPage, whatsnew: whatsNewPage };
   // focusKey: what to focus after (a data-k, or an element id); otherwise whatever had focus keeps it.
   function render(focusKey, animate = false) {
     if (!state) return;
