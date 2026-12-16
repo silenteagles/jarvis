@@ -82,7 +82,6 @@ jobs:
 
       - name: Install the Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-
       # Tauri's Linux build dependencies, ALSA for the voice helper, and patchelf with the GStreamer plugins the
       # AppImage bundles (bundleMediaFramework: spoken replies play through WebKit's GStreamer).
       - name: Install Linux build dependencies
