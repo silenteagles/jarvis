@@ -605,10 +605,32 @@
     const t = pageTab('model', tabs, on.length ? 'default' : 'accounts');
     const head = el('div', { className: 'mhead' }, tabRow('Model', 'model-panel', tabs, t, (id) => { ui.tabs.model = id; }));
     if (t === 'accounts') return [head, tabPanel('model-panel', t, el('div', { className: 'group paged' }, el('div', { className: 'ghead' }, el('p', { textContent: 'Sign in to use their models.' })), box)), foot(null, nav)];
+    const fm = state.freeModel;
+    const freeBox = fm ? group('Active free model', 'Live free OpenRouter model Jarvis is using right now.', null,
+      el('div', { className: 'setting' },
+        el('span', {}, fm.activeName || fm.activeId || 'None',
+          el('small', {
+            className: fm.switched ? 'wrap ok' : 'wrap',
+            role: 'status',
+            textContent: fm.switched
+              ? `Auto-switched from ${fm.defaultName} (${fm.activeId})`
+              : fm.activeId === 'openrouter/free'
+                ? `OpenRouter auto-router (${fm.activeId})${fm.autoSwitch ? ' · Auto-switch on' : ''}`
+                : `${fm.activeId}${fm.autoSwitch ? ' · Auto-switch on' : ''}`,
+          })),
+        el('span', { className: 'ok', textContent: fm.switched ? 'Switched' : 'Active' })),
+      ...(fm.limited?.length ? [el('div', { className: 'setting' },
+        el('span', {}, 'Set aside temporarily',
+          el('small', {
+            className: 'wrap late',
+            textContent: fm.limited.map((x) => x.until
+              ? `${x.name} until ${new Date(x.until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+              : x.name).join(' · '),
+          })))] : [])) : null;
     return [head, tabPanel('model-panel', t, ...(t === 'hybrid' ? [hybrid] : t === 'crew' ? [crew] : t === 'backups' ? [backups] : [group(null, 'Which AI answers you.', null,
       select ?? el('p', { className: 'empty', textContent: 'Sign in on the Accounts tab first.' }),
       effortRow('default', model, true),
-      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite'))]))];
+      toggle('Lite mode', 'For small or local models. Fewer features.', state.lite, () => act('lite'), 'lite')), ...(freeBox ? [freeBox] : [])]))];
   }
   // Hybrid models: a fast default for chatting, and the jobs that switch to a model picked here, then back. Shown once
   // an account is signed in. Each job's value is '' (the default model) or 'provider:modelId'.
