@@ -24,6 +24,17 @@
 
 ## Install
 
+This fork (`silenteagles/jarvis`) does not publish public release binaries yet, so build from source (or run the Windows **Release** workflow under GitHub Actions):
+
+```bash
+git clone https://github.com/silenteagles/jarvis.git
+cd jarvis/showcase/tauri
+(cd sidecar && npm ci && npm test)
+./build.sh
+```
+
+Upstream prebuilt installers (`EricTechPro/jarvis`, without this fork's Telegram/Voice Hub additions):
+
 macOS and Linux:
 
 ```bash
@@ -34,15 +45,6 @@ Windows (PowerShell):
 
 ```powershell
 curl.exe -fsSL https://raw.githubusercontent.com/EricTechPro/jarvis/main/get.ps1 | powershell -NoProfile -ExecutionPolicy Bypass -Command -
-```
-
-Build from source instead:
-
-```bash
-git clone https://github.com/EricTechPro/jarvis.git
-cd jarvis/showcase/tauri
-(cd sidecar && npm ci && npm test)
-./build.sh
 ```
 
 - Needs Rust, Node.js 22+, [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)

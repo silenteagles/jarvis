@@ -88,7 +88,7 @@ export function createSpeaker({ emit, onProblem = () => {}, log = () => {}, Fish
   let P = all.fish; // the service in use
   let key = null, voice = P.defaultVoice, pref = P.pick ?? P.models[0], model = pref, seq = 0, current = null, checking = null;
   // The pick and the cheaper ones after it (models run from priciest to free).
-  const chain = () => P.models.slice(Math.max(0, P.models.indexOf(pref)));
+  const chain = () => (P.noFallback ? [pref] : P.models.slice(Math.max(0, P.models.indexOf(pref))));
   let beats = new Map(), recent = [], warming = null; // phrase → [base64 PCM], for the current key, voice and model
   let prewarmed = null; // Fish's socket opened ahead of a reply (prewarm), for the key, voice and model it was opened with
   // A random beat, not one of the last few: one that's already made if there is one, so it plays instantly.

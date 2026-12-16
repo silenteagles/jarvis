@@ -1233,10 +1233,11 @@
   // ---------------------------------------------------------------- Voice Hub
   function voiceHubPage() {
     const v = state.voiceHub ?? {};
+    const winFreeAvailable = v.winFreeAvailable !== false;
     ui.vh ??= {
-      mode: v.activeTts === 'customtts' ? 'custom' : 'free',
+      mode: !winFreeAvailable || v.activeTts === 'customtts' ? 'custom' : 'free',
       winVoice: v.winFreeVoice || 'default',
-      winRate: Number(v.winFreeRate ?? 1),
+      winRate: Number.isFinite(Number(v.winFreeRate)) ? Number(v.winFreeRate) : 1,
       url: v.customTtsUrl || '',
       model: v.customTtsModel || 'gpt-4o-mini-tts',
       voice: v.customTtsVoice || 'alloy',
@@ -1291,12 +1292,13 @@
     }));
     const orInput = el('span', { className: 'px field' }, el('input', {
       id: 'vh-ormodel', type: 'text', value: ui.vh.orModel,
-      placeholder: 'Or paste any ID (e.g. meta-llama/llama-3.3-70b-instruct:free)',
+      placeholder: 'Or paste any ID (e.g. openrouter/free or google/gemma-4-31b-it:free)',
       'aria-label': 'Custom OpenRouter model ID', autocomplete: 'off', spellcheck: false, maxLength: 120,
       on: { input: (e) => { ui.vh.orModel = e.target.value; } },
     }));
 
-    const voiceBody = ui.vh.mode === 'free'
+    if (!winFreeAvailable) ui.vh.mode = 'custom';
+    const voiceBody = winFreeAvailable && ui.vh.mode === 'free'
       ? [
           picks('Speed', [['-1', 'Slower'], ['0', 'Normal'], ['1', 'Brisk'], ['2', 'Fast']], String(ui.vh.winRate), (val) => { ui.vh.winRate = Number(val); render('vhrate'); }, 'vhrate'),
           el('div', { className: 'keyform' }, winVoiceInput),
@@ -1337,8 +1339,14 @@
         el('div', { className: 'setting' },
           el('span', {}, 'Active AI model', el('small', { className: 'wrap', textContent: v.activeModel ? `${v.activeProvider} / ${v.activeModel}` : 'None selected' })),
           el('small', { className: v.openRouterSignedIn ? 'ok' : 'late', textContent: v.openRouterSignedIn ? 'OpenRouter connected' : 'Add key in Model → Accounts' }))),
-      group('Step 1 — Voice (How Jarvis speaks)', 'Use Free Windows Voice offline, or switch to Custom API for Velona/OpenAI/Groq/ElevenLabs.', null,
-        picks('Voice type', [['free', 'Free Windows Voice'], ['custom', 'Custom Voice API']], ui.vh.mode, (val) => { ui.vh.mode = val; render('vhmode'); }, 'vhmode'),
+      group('Step 1 — Voice (How Jarvis speaks)',
+        winFreeAvailable
+          ? 'Use Free Windows Voice offline, or switch to Custom API for Velona/OpenAI/Groq/ElevenLabs.'
+          : 'Connect Velona, OpenAI, Groq (Orpheus), ElevenLabs, or local Kokoro/Piper with your own key.',
+        null,
+        winFreeAvailable
+          ? picks('Voice type', [['free', 'Free Windows Voice'], ['custom', 'Custom Voice API']], ui.vh.mode, (val) => { ui.vh.mode = val; render('vhmode'); }, 'vhmode')
+          : null,
         ...voiceBody),
       group('Step 2 — Free OpenRouter Model (Brain)', 'Click any free model below (requires your OpenRouter key in Model → Accounts).', null,
         picks('Free models', orPresets.map((m) => [m.id, m.label]), v.activeProvider === 'openrouter' ? v.activeModel : '', (id) => {

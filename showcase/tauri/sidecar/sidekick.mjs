@@ -72,7 +72,7 @@ import { deleteSkill, listSkills, readSkill, saveSkill, setExtraSkillsDir, skill
 import { accountNames, brainLayout, brainName, checkForm, checkSecondBrain, createBrain, desktopBrainDir, KEYS as BRAIN_KEYS, layoutFound, makeDesktopBrain, migrateBrain, resolveBrain, secondBrainBlock } from './secondbrain.mjs';
 import { getJob, jobBrief, jobsText, listJobs, markRun, nextJobDue, removeJob, takeDueJobs, updateJob } from './jobs.mjs';
 import { createTelegramBridge } from './telegram.mjs';
-import { CUSTOM_TTS_PRESETS, CUSTOM_TTS_SECRET, FREE_OPENROUTER_PRESETS, VOICEHUB_PROVIDERS, customOpenRouterModelInfo, validateTtsUrl } from './voicehub.mjs';
+import { CUSTOM_TTS_PRESETS, CUSTOM_TTS_SECRET, VOICEHUB_PROVIDERS, customOpenRouterModelInfo, fetchOpenRouterCatalog, getCachedFreeOpenRouterPresets, parseWinFreeRate, resolveOpenRouterModel, validateTtsUrl } from './voicehub.mjs';
 import { z } from 'zod';
 
 console.log = console.info = (...a) => console.error(...a);
@@ -321,7 +321,7 @@ function aimSpeaker(id) {
   speech.setProvider(id);
   speech.setStudioSpeak?.(config.studioSpeak); // how much VoiceStudio says out loud
   if (TTS[id]?.local) speech.setLocalVoice(studioVoice());
-  else if (id === 'winfree') { speech.setVoice(config.winFreeVoice || 'default'); speech.setModel(`rate:${config.winFreeRate ?? 1}`); }
+  else if (id === 'winfree') { speech.setVoice(config.winFreeVoice || 'default'); speech.setModel(`rate:${parseWinFreeRate(config.winFreeRate, 1)}`); }
   else if (id === 'customtts') { speech.setVoice(config.customTtsVoice || 'alloy'); speech.setModel('custom'); }
   else if (id === 'gemini') { speech.setVoice(geminiVoice()); speech.setModel(config.geminiModel); }
   else { speech.setVoice(lookVoice()); speech.setModel(config.fishModel); }
@@ -2350,25 +2350,35 @@ function brainState() {
 }
 // The page's messages: check (the status of each location typed, and what root holds), save (an existing folder,
 // with any location chosen by hand) and create (a new one: folders and starter files, never over a file).
-function registerPinnedOpenRouterModels() {
+function registerPinnedOpenRouterModels(byId = null) {
   const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
-  const infos = list.map(customOpenRouterModelInfo).filter(Boolean);
+  const infos = list
+    .map((id) => customOpenRouterModelInfo(id, byId?.get(id) ?? null))
+    .filter((info) => info && info.supportsImages && info.supportsTools);
   if (infos.length) registerRuntimeModels(infos);
 }
 registerPinnedOpenRouterModels();
+
+function refreshOpenRouterFreeCatalog() {
+  return fetchOpenRouterCatalog().then((cat) => {
+    if (cat.ok && cat.byId) registerPinnedOpenRouterModels(cat.byId);
+    if (panelOpen) panel();
+  }).catch(() => {});
+}
 
 function voiceHubState() {
   return {
     activeTts: tts().id,
     replies: config.replies,
+    winFreeAvailable: process.platform === 'win32',
     winFreeVoice: config.winFreeVoice || 'default',
-    winFreeRate: Number(config.winFreeRate ?? 1),
+    winFreeRate: parseWinFreeRate(config.winFreeRate, 1),
     customTtsUrl: config.customTtsUrl || '',
     customTtsModel: config.customTtsModel || 'gpt-4o-mini-tts',
     customTtsVoice: config.customTtsVoice || 'alloy',
     customTtsKeySaved: !!config.customTtsKeySaved,
     ttsPresets: CUSTOM_TTS_PRESETS,
-    freeOpenRouterPresets: FREE_OPENROUTER_PRESETS,
+    freeOpenRouterPresets: getCachedFreeOpenRouterPresets(),
     customOpenRouterModels: Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [],
     activeProvider: config.provider || '',
     activeModel: config.model || '',
@@ -2379,10 +2389,12 @@ function voiceHubState() {
 async function onVoiceHub(m) {
   try {
     if (m.op === 'use_winfree') {
+      if (process.platform !== 'win32') return panelNote('Free Windows Voice is available on Windows only.', true);
       if (typeof m.voice === 'string') config.winFreeVoice = m.voice.trim().slice(0, 80) || 'default';
-      if (m.rate !== undefined) config.winFreeRate = Math.max(-5, Math.min(6, Math.round(Number(m.rate) || 1)));
+      if (m.rate !== undefined) config.winFreeRate = parseWinFreeRate(m.rate, 1);
       config.tts = 'winfree';
       config.replies = 'voice';
+      agentStale = true;
       saveConfig();
       await useTts('winfree');
       speakLine('Free Windows Voice is on.', 'happy');
@@ -2402,6 +2414,7 @@ async function onVoiceHub(m) {
         config.tts = 'customtts';
         config.replies = 'voice';
       }
+      agentStale = true;
       saveConfig();
       await useTts('customtts', rawKey || undefined);
       panelNote(`Custom TTS saved (${config.customTtsModel} / ${config.customTtsVoice}).`);
@@ -2412,22 +2425,30 @@ async function onVoiceHub(m) {
       if (config.tts === 'customtts') await useTts('customtts', '');
       panelNote('Custom TTS API key removed.');
     } else if (m.op === 'test_voice') {
-      if (config.replies !== 'voice') { config.replies = 'voice'; saveConfig(); }
+      if (config.replies !== 'voice') { config.replies = 'voice'; agentStale = true; saveConfig(); }
       const r = await speech.probe('Hello.');
       if (!r?.ok) panelNote(r?.message || 'Voice test failed. Check your endpoint or key.', true);
       else { speakLine('Hello, this is Jarvis speaking from Voice Hub.', 'happy'); panelNote('Voice test succeeded.'); }
     } else if (m.op === 'use_openrouter_model') {
-      const info = customOpenRouterModelInfo(m.modelId);
-      if (!info) return panelNote('Enter a valid OpenRouter model ID (like meta-llama/llama-3.3-70b-instruct:free).', true);
+      await refreshAuth();
+      if (!signedIn.get('openrouter')) {
+        return panelNote('Add your OpenRouter API key in Model → Accounts first.', true);
+      }
+      const rawId = String(m.modelId ?? '').trim();
+      const res = await resolveOpenRouterModel(rawId, { existingModel: getModel(rawId) });
+      if (!res.ok) return panelNote(res.error, true);
+      registerRuntimeModels([res.info]);
+      if (!canRun('openrouter', res.info.id)) {
+        return panelNote(`Jarvis cannot run "${res.info.id}" with the current OpenRouter setup.`, true);
+      }
       const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
-      if (!list.includes(info.id)) config.customOpenRouterModels = [...list, info.id].slice(-20);
-      registerRuntimeModels([info]);
+      if (!list.includes(res.info.id)) config.customOpenRouterModels = [...list, res.info.id].slice(-20);
       config.provider = 'openrouter';
-      config.model = info.id;
+      config.model = res.info.id;
       agentStale = true;
       saveConfig();
       menu();
-      panelNote(`Switched to OpenRouter model: ${info.id}`);
+      panelNote(`Switched to OpenRouter model: ${res.info.id}`);
     } else if (m.op === 'remove_openrouter_model') {
       const id = String(m.modelId ?? '').trim();
       config.customOpenRouterModels = (config.customOpenRouterModels ?? []).filter((x) => x !== id);
@@ -3187,7 +3208,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   let m;
   try { m = JSON.parse(line); } catch { return; }
   if (m.type === 'menu') onMenu(m.id, m.via).catch((e) => console.error('menu', e));
-  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); }); refreshCodex(); }
+  else if (m.type === 'panel_open') { panelOpen = true; panelAt = Date.now(); logLine('panel_open', {}); if (VOICE_OK) send({ type: 'voice_mics' }); Promise.all([refreshAuth(), signedIn.get('local') && syncLocal(), tts().local && speech.checkLocal()]).catch(() => {}).finally(() => { panel(); refreshCatalogs(); refreshOpenRouterFreeCatalog(); }); refreshCodex(); }
   else if (m.type === 'diagnostics') { shellInfo?.(m); shellInfo = null; }
   else if (m.type === 'panel_closed') { panelOpen = false; logLine('panel_closed', { why: String(m.why ?? ''), ms: Date.now() - panelAt }); }
   else if (m.type === 'panel_key' && typeof m.provider === 'string' && typeof m.key === 'string') {

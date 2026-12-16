@@ -1,6 +1,29 @@
 {
   "updates": [
     {
+      "version": "0.2.15",
+      "date": "2026-12-16",
+      "title": "Voice Hub Reliability Fixes",
+      "summary": "Live OpenRouter free models, WAV resampling, Groq Orpheus TTS, and timeout fixes.",
+      "items": [
+        {
+          "kind": "improved",
+          "title": "Live OpenRouter free models",
+          "text": "Fetches current vision and tool-capable free models with real capability checks."
+        },
+        {
+          "kind": "fixed",
+          "title": "Custom TTS audio & Groq",
+          "text": "Resamples WAV audio to 24 kHz, rejects MP3, adds timeouts, and uses Groq Orpheus."
+        },
+        {
+          "kind": "fixed",
+          "title": "Windows voice & URL fixes",
+          "text": "Preserves speed 0, UTF-8 text, IPv6 ::1 localhost, and hides Windows voice on Mac/Linux."
+        }
+      ]
+    },
+    {
       "version": "0.2.14",
       "title": "Cleaner Voice Hub & Fixes",
       "summary": "Fixed OpenRouter free model switching, real audio on Test Voice, and a cleaner UI.",
