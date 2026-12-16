@@ -2353,7 +2353,7 @@ function brainState() {
 function registerPinnedOpenRouterModels() {
   const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
   const infos = list.map(customOpenRouterModelInfo).filter(Boolean);
-  if (infos.length) registerCustomModels(infos);
+  if (infos.length) registerRuntimeModels(infos);
 }
 registerPinnedOpenRouterModels();
 
@@ -2385,6 +2385,7 @@ async function onVoiceHub(m) {
       config.replies = 'voice';
       saveConfig();
       await useTts('winfree');
+      speakLine('Free Windows Voice is on.', 'happy');
       panelNote('Free Windows Voice activated (offline, unlimited).');
     } else if (m.op === 'save_custom_tts') {
       const v = validateTtsUrl(m.url);
@@ -2412,15 +2413,15 @@ async function onVoiceHub(m) {
       panelNote('Custom TTS API key removed.');
     } else if (m.op === 'test_voice') {
       if (config.replies !== 'voice') { config.replies = 'voice'; saveConfig(); }
-      const r = await speech.probe('Hello, this is Jarvis speaking from Voice Hub.');
+      const r = await speech.probe('Hello.');
       if (!r?.ok) panelNote(r?.message || 'Voice test failed. Check your endpoint or key.', true);
-      else { say('Voice Hub is working.', 'happy'); panelNote('Voice test succeeded.'); }
+      else { speakLine('Hello, this is Jarvis speaking from Voice Hub.', 'happy'); panelNote('Voice test succeeded.'); }
     } else if (m.op === 'use_openrouter_model') {
       const info = customOpenRouterModelInfo(m.modelId);
       if (!info) return panelNote('Enter a valid OpenRouter model ID (like meta-llama/llama-3.3-70b-instruct:free).', true);
       const list = Array.isArray(config.customOpenRouterModels) ? config.customOpenRouterModels : [];
       if (!list.includes(info.id)) config.customOpenRouterModels = [...list, info.id].slice(-20);
-      registerCustomModels([info]);
+      registerRuntimeModels([info]);
       config.provider = 'openrouter';
       config.model = info.id;
       agentStale = true;

@@ -129,7 +129,7 @@ function synthWindowsWav(text, { voice = 'default', rate = 1 } = {}, signal) {
 export class WinFreeVoice {
   constructor({ voice = 'default', model = 'rate:1', onAudio = () => {}, onEnd = () => {}, onError = () => {}, synth = synthWindowsWav } = {}) {
     this.voice = voice || 'default';
-    this.rate = Number(String(model || 'rate:1').replace(/^rate:/, '')) || 1;
+    const parsedRate = Number(String(model || 'rate:1').replace(/^rate:/, '')); this.rate = Number.isFinite(parsedRate) ? parsedRate : 1;
     this.onAudio = onAudio;
     this.onEnd = onEnd;
     this.onError = onError;

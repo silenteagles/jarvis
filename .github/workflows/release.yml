@@ -81,7 +81,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install the Tauri CLI
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo install tauri-cli --version "^2" --locked
 
       # Tauri's Linux build dependencies, ALSA for the voice helper, and patchelf with the GStreamer plugins the
       # AppImage bundles (bundleMediaFramework: spoken replies play through WebKit's GStreamer).

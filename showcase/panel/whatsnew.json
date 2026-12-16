@@ -1,6 +1,29 @@
 {
   "updates": [
     {
+      "version": "0.2.14",
+      "title": "Cleaner Voice Hub & Fixes",
+      "summary": "Fixed OpenRouter free model switching, real audio on Test Voice, and a cleaner UI.",
+      "items": [
+        {
+          "kind": "fixed",
+          "title": "OpenRouter free models",
+          "text": "Picking any OpenRouter :free or custom model in Voice Hub now registers cleanly."
+        },
+        {
+          "kind": "fixed",
+          "title": "Test Voice audio",
+          "text": "Clicking Test Voice or Use Free Voice now speaks out loud immediately."
+        },
+        {
+          "kind": "improved",
+          "title": "Simple 2-step Voice Hub",
+          "text": "Redesigned Voice Hub into Step 1 (Voice) and Step 2 (Free Model) with zero overlap."
+        }
+      ],
+      "date": "2026-12-16"
+    },
+    {
       "version": "0.2.13",
       "date": "2026-12-16",
       "items": [
